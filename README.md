@@ -173,3 +173,12 @@ Requirements and behavior:
 See the [/script/](/script/) directory for some tools to help with the development process. They generally follow the [Script to rule them all](https://github.com/github/scripts-to-rule-them-all) pattern. Most useful is `./script/bootstrap` which will create a venv and install both the runtime and development related requirements. It will also hook up a pre-commit hook that covers most of what's run by CI.
 
 There is a [docker-compose.yml](/docker-compose.yml) file included in the repo that will set up a PowerDNS server with the API enabled for use in development. The api-key for it is `its@secret`.
+
+#### Integration tests
+
+`./script/integration` builds the development PowerDNS image, starts it and a
+MariaDB server in containers, and runs the tests in
+[tests/integration/](/tests/integration/) against them. It uses `docker` if it
+can reach the Docker daemon and `podman` otherwise; set `CONTAINER_RUNTIME` to
+choose. The containers are removed when the tests finish. `./script/test` and
+`./script/coverage` skip these tests.
