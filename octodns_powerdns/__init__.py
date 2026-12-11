@@ -3,6 +3,7 @@
 #
 
 import logging
+from base64 import b64decode
 from operator import itemgetter
 from urllib.parse import quote_plus
 
@@ -12,6 +13,7 @@ from octodns import __VERSION__ as octodns_version
 from octodns.provider import ProviderException
 from octodns.provider.base import BaseProvider
 from octodns.record import Record
+from octodns.record.ds import DsValue
 
 try:  # pragma: no cover
     from octodns.record.https import HttpsValue
@@ -46,6 +48,32 @@ def _encode_zone_name(name):
     return quote_plus(name).replace('%', '=')
 
 
+def _dnskey_key_tag(flags, protocol, algorithm, public_key):
+    # RFC 4034 Appendix B, computed over the DNSKEY RDATA. Algorithm 1
+    # (RSA/MD5) uses a different calculation, but PowerDNS can't sign with it.
+    rdata = bytes((flags >> 8, flags & 0xFF, protocol, algorithm)) + b64decode(
+        public_key
+    )
+    acc = 0
+    for i, byte in enumerate(rdata):
+        acc += byte if i & 1 else byte << 8
+    acc += (acc >> 16) & 0xFFFF
+    return acc & 0xFFFF
+
+
+# Launch backends that can hold DNSSEC keys and the setting that has to be set
+# for them to do so. A backend that isn't listed here is assumed to be capable,
+# so the check can only refuse configurations it understands.
+_DNSSEC_BACKEND_SETTINGS = {
+    'bind': 'dnssec-db',
+    'geoip': 'dnssec-keydir',
+    'gmysql': 'dnssec',
+    'godbc': 'dnssec',
+    'gpgsql': 'dnssec',
+    'gsqlite3': 'dnssec',
+}
+
+
 def _escape_unescaped_semicolons(value):
     pieces = value.split(';')
     if len(pieces) == 1:
@@ -62,6 +90,12 @@ class PowerDnsBaseProvider(BaseProvider):
     SUPPORTS_POOL_VALUE_STATUS = False
     SUPPORTS_ROOT_NS = True
     SUPPORTS_MULTIVALUE_PTR = True
+    SUPPORTS_DNSSEC = True
+    # Algorithms PowerDNS can sign with: RSASHA256, RSASHA512, ECDSAP256SHA256,
+    # ECDSAP384SHA384, ED25519, and ED448. Which one a zone gets is server
+    # configuration, `default-ksk-algorithm` (ecdsa256 by default), and 15 and
+    # 16 depend on how PowerDNS was built.
+    DNSSEC_ALGORITHMS = frozenset((8, 10, 13, 14, 15, 16))
     SUPPORTS = set(
         (
             'A',
@@ -137,6 +171,7 @@ class PowerDnsBaseProvider(BaseProvider):
 
         self._powerdns_version = None
         self._supports_dynamic = enable_dynamic
+        self._dnssec_capable = None
 
         sess = Session()
         sess.headers.update(
@@ -773,6 +808,15 @@ class PowerDnsBaseProvider(BaseProvider):
         except Exception:
             return ''
 
+    def _is_zone_not_found(self, http_error):
+        # >=4.2 returns 404 for an unknown zone, older versions 422
+        status_code = http_error.response.status_code
+        if self.check_status_not_found:
+            return status_code == 404
+        return status_code == 422 and self._get_error(http_error).startswith(
+            'Could not find domain '
+        )
+
     def _apply(self, plan):
         desired = plan.desired
         changes = plan.changes
@@ -842,10 +886,192 @@ class PowerDnsBaseProvider(BaseProvider):
                 raise
             self.log.debug('_apply:   created')
 
+        # signing changes come after records are written so that a zone that
+        # doesn't exist yet is created first, see _plan_dnssec_meta in core
+        dnssec = (plan.meta or {}).get('dnssec')
+        if dnssec:
+            self._apply_dnssec(
+                desired, encoded_name, dnssec['enabled']['desired']
+            )
+
         if self.notify:
             self._request_notify(encoded_name)
 
         self.log.debug('_apply:   complete')
+
+    def _server_config(self):
+        resp = self._get('config')
+        return {item['name']: item['value'] for item in resp.json()}
+
+    @property
+    def dnssec_capable(self):
+        '''
+        Whether the server's configuration has a backend that can store DNSSEC
+        keys. True when it can't tell, so this only catches the common case of
+        a generic SQL backend without `<backend>-dnssec=yes`.
+        '''
+        if self._dnssec_capable is None:
+            self._dnssec_capable = self._probe_dnssec_capable()
+        return self._dnssec_capable
+
+    def _probe_dnssec_capable(self):
+        try:
+            config = self._server_config()
+        except (HTTPError, TypeError, KeyError, ValueError) as e:
+            self.log.warning(
+                'dnssec_capable: probe failed (%s), assuming capable', e
+            )
+            return True
+        for backend in config.get('launch', '').split(','):
+            backend = backend.strip()
+            if not backend:
+                continue
+            # a named instance, gmysql:other, uses gmysql-other-* settings
+            kind = backend.split(':', 1)[0]
+            setting = _DNSSEC_BACKEND_SETTINGS.get(kind)
+            if setting is None:
+                # not one we know how to check, lmdb for example, which is
+                # always capable
+                return True
+            prefix = backend.replace(':', '-')
+            value = config.get(f'{prefix}-{setting}', '')
+            if setting == 'dnssec':
+                if value == 'yes':
+                    return True
+            elif value:
+                return True
+        return False
+
+    def _dnssec_enabled(self, zone):
+        self.log.debug('_dnssec_enabled: zone=%s', zone.decoded_name)
+        encoded_name = _encode_zone_name(zone.name)
+        try:
+            resp = self._get(f'zones/{encoded_name}')
+        except HTTPError as e:
+            if not self._is_zone_not_found(e):
+                raise
+            enabled = False
+        else:
+            # PowerDNS derives this from the zone having at least one active
+            # key, or from it being presigned
+            enabled = resp.json().get('dnssec', False)
+
+        if zone.dnssec.get('enabled') and not enabled:
+            # we're going to be asked to enable signing, check that the server
+            # can do it so the problem shows up in the plan rather than half
+            # way through an apply
+            if not self.dnssec_capable:
+                raise ProviderException(
+                    f'{zone.decoded_name}: unable to enable DNSSEC, the '
+                    f'PowerDNS server at {self.host} has no DNSSEC-capable '
+                    'backend configured, e.g. gmysql-dnssec=yes'
+                )
+
+        self.log.debug('_dnssec_enabled:   enabled=%s', enabled)
+        return enabled
+
+    def dnssec_keys(self, zone):
+        '''
+        Return the zone's DNSSEC keys in a normalized form, an empty list if
+        the zone doesn't exist or isn't signed.
+
+        Each key is a dict with `flags`, `protocol`, `algorithm`, `public_key`,
+        and `key_tag`, the DNSKEY data, plus `key_type` (`csk`, `ksk`, or
+        `zsk`), `active`, `published`, and `ds`, a list of `DsValue` for every
+        digest type the server provides. Only keys with the SEP flag, KSKs and
+        CSKs, have DS entries.
+
+        This uses the cryptokeys list endpoint, which never includes private
+        key material.
+        '''
+        self.log.debug('dnssec_keys: zone=%s', zone.decoded_name)
+        encoded_name = _encode_zone_name(zone.name)
+        try:
+            resp = self._get(f'zones/{encoded_name}/cryptokeys')
+        except HTTPError as e:
+            if not self._is_zone_not_found(e):
+                raise
+            return []
+
+        keys = []
+        for cryptokey in resp.json():
+            flags, protocol, algorithm, public_key = cryptokey['dnskey'].split(
+                ' ', 3
+            )
+            flags = int(flags)
+            protocol = int(protocol)
+            algorithm = int(algorithm)
+            keys.append(
+                {
+                    'flags': flags,
+                    'protocol': protocol,
+                    'algorithm': algorithm,
+                    'public_key': public_key,
+                    'key_tag': _dnskey_key_tag(
+                        flags, protocol, algorithm, public_key
+                    ),
+                    'key_type': cryptokey['keytype'],
+                    'active': cryptokey['active'],
+                    # older versions don't report published, keys were
+                    # published unless they were inactive
+                    'published': cryptokey.get('published', True),
+                    'ds': [
+                        DsValue(DsValue.from_rdata_text(ds))
+                        for ds in cryptokey.get('ds', [])
+                    ],
+                }
+            )
+
+        keys.sort(key=lambda k: (-k['flags'], k['key_tag']))
+        return keys
+
+    def _apply_dnssec(self, desired, encoded_name, enabled):
+        name = desired.decoded_name
+        if enabled:
+            self.log.info('_apply_dnssec: enabling DNSSEC for %s', name)
+        else:
+            self.log.warning(
+                '_apply_dnssec: disabling DNSSEC for %s, PowerDNS deletes '
+                'all of its keys; enabling it again generates new keys and '
+                'needs a new DS at the parent',
+                name,
+            )
+
+        try:
+            self._put(f'zones/{encoded_name}', data={'dnssec': enabled})
+        except HTTPError as e:
+            error = self._get_error(e)
+            if (
+                e.response.status_code == 422
+                and 'No backend was able to secure' in error
+            ):
+                raise ProviderException(
+                    f'{name}: unable to enable DNSSEC, the PowerDNS server '
+                    f'at {self.host} has no DNSSEC-capable backend '
+                    f'configured, e.g. gmysql-dnssec=yes: {error}'
+                ) from e
+            self.log.error(
+                '_apply_dnssec:   status=%d, text=%s',
+                e.response.status_code,
+                e.response.text,
+            )
+            raise
+
+        if enabled:
+            for key in self.dnssec_keys(desired):
+                self.log.info(
+                    '_apply_dnssec:   %s key %d, algorithm %d, active=%s',
+                    key['key_type'],
+                    key['key_tag'],
+                    key['algorithm'],
+                    key['active'],
+                )
+                for ds in key['ds']:
+                    self.log.info(
+                        '_apply_dnssec:     DS for the parent of %s: %s',
+                        name,
+                        ds.to_rdata_text(),
+                    )
 
     def _request_notify(self, zoneid):
         self.log.debug('_request_notify: requesting notification: %s', zoneid)

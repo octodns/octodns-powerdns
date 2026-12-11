@@ -130,6 +130,44 @@ If the probe can't run (for example, the API key lacks access to `config`),
 set `enable_dynamic: true` on the provider to force dynamic support on. Set
 `enable_dynamic: false` to force it off regardless of server configuration.
 
+#### DNSSEC
+
+The provider can turn DNSSEC signing on and off with octoDNS's zone-level
+`dnssec` configuration. This depends on DNSSEC support in octoDNS core that
+hasn't been released yet.
+
+```yaml
+zones:
+  example.com.:
+    sources:
+      - config
+    targets:
+      - powerdns
+    dnssec:
+      enabled: true
+```
+
+Enabling sets the zone's `dnssec` flag through the API. PowerDNS generates the
+keys using its `default-ksk-algorithm` and `default-zsk-algorithm` settings.
+With PowerDNS's defaults, that's a single ECDSAP256SHA256 (algorithm 13)
+combined signing key. The DS records for the parent are logged when signing is
+enabled.
+
+> [!WARNING]
+> Disabling signing deletes all of the zone's keys. Enabling it again
+> generates new keys, so the DS records at the parent have to be replaced.
+
+Requirements and behavior:
+
+- The backend that holds the zone has to support DNSSEC. For the generic SQL
+  backends, that means setting `gmysql-dnssec=yes` or its equivalent. The
+  provider checks the server's configuration when it plans to enable signing.
+- PowerDNS rectifies a signed zone after each API change when
+  `default-api-rectify` is `yes`, which is the default. If you've turned it
+  off, you need to rectify the zone yourself after changes.
+- NSEC3 and key algorithms aren't managed by octoDNS. Use PowerDNS's settings
+  or API for them.
+
 ### Development
 
 See the [/script/](/script/) directory for some tools to help with the development process. They generally follow the [Script to rule them all](https://github.com/github/scripts-to-rule-them-all) pattern. Most useful is `./script/bootstrap` which will create a venv and install both the runtime and development related requirements. It will also hook up a pre-commit hook that covers most of what's run by CI.
