@@ -91,11 +91,10 @@ class PowerDnsBaseProvider(BaseProvider):
     SUPPORTS_ROOT_NS = True
     SUPPORTS_MULTIVALUE_PTR = True
     SUPPORTS_DNSSEC = True
-    # Algorithms PowerDNS can sign with: RSASHA256, RSASHA512, ECDSAP256SHA256,
-    # ECDSAP384SHA384, ED25519, and ED448. Which one a zone gets is server
-    # configuration, `default-ksk-algorithm` (ecdsa256 by default), and 15 and
-    # 16 depend on how PowerDNS was built.
-    DNSSEC_ALGORITHMS = frozenset((8, 10, 13, 14, 15, 16))
+    # Operation names from core's BaseProvider.DNSSEC_OP_*, spelled out so
+    # that applying a plan doesn't depend on a core version that has them
+    DNSSEC_OPERATION_ENABLE = 'enable'
+    DNSSEC_OPERATION_STOP_SIGNING = 'stop_signing'
     SUPPORTS = set(
         (
             'A',
@@ -897,7 +896,7 @@ class PowerDnsBaseProvider(BaseProvider):
         if self.notify:
             self._request_notify(encoded_name)
 
-        if self.DNSSEC_OP_ENABLE in operations:
+        if self.DNSSEC_OPERATION_ENABLE in operations:
             self._report_dnssec_keys(desired)
 
         self.log.debug('_apply:   complete')
@@ -996,7 +995,10 @@ class PowerDnsBaseProvider(BaseProvider):
         # server can sign so that a misconfiguration shows up in the plan
         # rather than half way through an apply.
         operations = super()._dnssec_operations(zone, state, enabled)
-        if self.DNSSEC_OP_ENABLE in operations and not self.dnssec_capable:
+        if (
+            self.DNSSEC_OPERATION_ENABLE in operations
+            and not self.dnssec_capable
+        ):
             raise ProviderException(
                 f'{zone.decoded_name}: unable to enable DNSSEC, the '
                 f'PowerDNS server at {self.host} has no DNSSEC-capable '
@@ -1063,10 +1065,10 @@ class PowerDnsBaseProvider(BaseProvider):
 
     def _apply_dnssec_operation(self, desired, encoded_name, operation):
         name = desired.decoded_name
-        if operation == self.DNSSEC_OP_ENABLE:
+        if operation == self.DNSSEC_OPERATION_ENABLE:
             self.log.info('_apply: enabling DNSSEC for %s', name)
             enabled = True
-        elif operation == self.DNSSEC_OP_STOP_SIGNING:
+        elif operation == self.DNSSEC_OPERATION_STOP_SIGNING:
             self.log.warning(
                 '_apply: disabling DNSSEC for %s, PowerDNS deletes all of '
                 'its keys; enabling it again generates new keys and needs a '

@@ -7,7 +7,7 @@
 from os import environ
 from shlex import split
 from subprocess import run
-from unittest import TestCase, skipUnless
+from unittest import TestCase, skipIf, skipUnless
 
 from dns.dnssec import key_id
 from dns.message import make_query
@@ -16,6 +16,7 @@ from dns.rdatatype import DNSKEY, RRSIG
 from requests import HTTPError
 
 from octodns.provider import SupportsException
+from octodns.provider.base import BaseProvider
 from octodns.record import Record
 from octodns.zone import Zone
 
@@ -26,6 +27,11 @@ ZONE_NAME = 'dnssec-integration.test.'
 
 
 @skipUnless(HOST, 'POWERDNS_INTEGRATION_HOST is not set')
+# TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+@skipIf(
+    not hasattr(BaseProvider, '_dnssec_state'),
+    'octoDNS core without DNSSEC support',
+)
 class TestPowerDnsDnssecIntegration(TestCase):
     def setUp(self):
         self.dns_port = int(environ['POWERDNS_INTEGRATION_DNS_PORT'])

@@ -5,13 +5,15 @@
 from json import dumps, loads
 from logging import getLogger
 from os.path import dirname, join
-from unittest import TestCase
+from unittest import TestCase, skipIf
+from unittest.mock import patch
 
 from requests import HTTPError
 from requests_mock import ANY
 from requests_mock import mock as requests_mock
 
 from octodns.provider import ProviderException, SupportsException
+from octodns.provider.base import BaseProvider
 from octodns.provider.yaml import YamlProvider
 from octodns.record import Record, ValidationError
 from octodns.record.ds import DsValue
@@ -1155,6 +1157,9 @@ class TestPowerDnsLuaRecord(TestCase):
 
 SERVER_URL = 'http://non.existent:8081/api/v1/servers/localhost'
 
+# octoDNS core's DNSSEC support, unreleased at the time of writing
+CORE_SUPPORTS_DNSSEC = hasattr(BaseProvider, '_dnssec_state')
+
 CRYPTOKEYS_SIGNED = [
     {
         'active': True,
@@ -1221,9 +1226,6 @@ class TestPowerDnsProviderDnssec(TestCase):
     def test_supports_dnssec(self):
         provider = self._provider()
         self.assertTrue(provider.SUPPORTS_DNSSEC)
-        self.assertEqual(
-            frozenset((8, 10, 13, 14, 15, 16)), provider.DNSSEC_ALGORITHMS
-        )
 
     def test_is_zone_not_found(self):
         provider = self._provider()
@@ -1403,7 +1405,6 @@ class TestPowerDnsProviderDnssec(TestCase):
                 },
                 state,
             )
-            provider._dnssec_normalize_state(zone, state)
 
             # signed, one active key
             self._mock_state(mock, keys=CRYPTOKEYS_SIGNED, dnssec=True)
@@ -1416,7 +1417,6 @@ class TestPowerDnsProviderDnssec(TestCase):
                 },
                 state,
             )
-            provider._dnssec_normalize_state(zone, state)
 
             # unsigned with a leftover inactive key
             self._mock_state(mock, keys=[inactive], dnssec=False)
@@ -1424,7 +1424,6 @@ class TestPowerDnsProviderDnssec(TestCase):
             self.assertFalse(state['signing'])
             self.assertIn('inactive_keys=1', state['provider_state'])
             self.assertIn('active_keys=0', state['provider_state'])
-            provider._dnssec_normalize_state(zone, state)
 
             # missing dnssec key in the zone
             data = self._zone_json()
@@ -1439,9 +1438,9 @@ class TestPowerDnsProviderDnssec(TestCase):
             self.assertTrue(state['signing'])
             self.assertFalse(state['can_stop_signing'])
             self.assertIn('presigned=true', state['provider_state'])
-            normalized = provider._dnssec_normalize_state(zone, state)
-            self.assertFalse(normalized['can_stop_signing'])
 
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not CORE_SUPPORTS_DNSSEC, 'octoDNS core without DNSSEC support')
     def test_dnssec_state_ignores_zone_dnssec(self):
         provider = self._provider()
         with requests_mock() as mock:
@@ -1455,6 +1454,72 @@ class TestPowerDnsProviderDnssec(TestCase):
         self.assertEqual(states[0], states[2])
         self.assertTrue(states[0]['signing'])
 
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not CORE_SUPPORTS_DNSSEC, 'octoDNS core without DNSSEC support')
+    def test_dnssec_state_normalizes(self):
+        # every state _dnssec_state reports is valid as far as core's concerned
+        provider = self._provider()
+        zone = Zone('unit.tests.', [])
+        inactive = dict(CRYPTOKEYS_SIGNED[0], active=False)
+        with requests_mock() as mock:
+            self._version(mock)
+            mock.get(self._zone_url(), status_code=404, text='Not Found')
+            states = [provider._dnssec_state(zone)]
+            for keys, zone_data in (
+                (None, {'dnssec': False}),
+                (CRYPTOKEYS_SIGNED, {'dnssec': True}),
+                ([inactive], {'dnssec': False}),
+                (None, {'dnssec': False, 'presigned': True}),
+            ):
+                self._mock_state(mock, keys=keys, **zone_data)
+                states.append(provider._dnssec_state(zone))
+        for state in states:
+            normalized = provider._dnssec_normalize_state(zone, state)
+            self.assertEqual(state['signing'], normalized['signing'])
+        self.assertFalse(normalized['can_stop_signing'])
+
+    def test_dnssec_operations(self):
+        # core's default sequence is patched in so this runs without core's
+        # DNSSEC support, the plan tests cover the real thing
+        provider = self._provider()
+        zone = Zone('unit.tests.', [])
+        state = {'signing': False}
+        with requests_mock() as mock:
+            self._version(mock)
+            self._config(mock, launch='gmysql', **{'gmysql-dnssec': 'no'})
+            for operations in ([], ['stop_signing']):
+                with patch.object(
+                    BaseProvider,
+                    '_dnssec_operations',
+                    create=True,
+                    return_value=operations,
+                ) as base:
+                    self.assertEqual(
+                        operations,
+                        provider._dnssec_operations(zone, state, False),
+                    )
+                    base.assert_called_once_with(zone, state, False)
+            # no capability check unless enabling
+            self.assertFalse(
+                [r for r in mock.request_history if r.path.endswith('/config')]
+            )
+
+            with patch.object(
+                BaseProvider,
+                '_dnssec_operations',
+                create=True,
+                return_value=['enable'],
+            ):
+                with self.assertRaises(ProviderException) as ctx:
+                    provider._dnssec_operations(zone, state, True)
+                self.assertIn('no DNSSEC-capable backend', str(ctx.exception))
+
+                provider._dnssec_capable = None
+                self._config(mock, launch='gmysql', **{'gmysql-dnssec': 'yes'})
+                self.assertEqual(
+                    ['enable'], provider._dnssec_operations(zone, state, True)
+                )
+
     def test_dnssec_state_missing_zone(self):
         zone = Zone('unit.tests.', [])
         url = self._zone_url()
@@ -1464,7 +1529,6 @@ class TestPowerDnsProviderDnssec(TestCase):
             mock.get(url, status_code=404, text='Not Found')
             state = provider._dnssec_state(zone)
             self.assertEqual({'signing': False}, state)
-            provider._dnssec_normalize_state(zone, state)
             self.assertEqual([], self._cryptokey_gets(mock))
 
         legacy = self._provider()
@@ -1505,6 +1569,8 @@ class TestPowerDnsProviderDnssec(TestCase):
         desired = Zone(name, [], dnssec={'enabled': enabled})
         return provider.plan(desired)
 
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not CORE_SUPPORTS_DNSSEC, 'octoDNS core without DNSSEC support')
     def test_plan_enable(self):
         provider = self._provider()
         zone = Zone('xunit.tests.', [])
@@ -1527,6 +1593,8 @@ class TestPowerDnsProviderDnssec(TestCase):
         )
         self.assertFalse(state['signing'])
 
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not CORE_SUPPORTS_DNSSEC, 'octoDNS core without DNSSEC support')
     def test_plan_disable(self):
         provider = self._provider()
         with requests_mock() as mock:
@@ -1536,6 +1604,8 @@ class TestPowerDnsProviderDnssec(TestCase):
         self.assertFalse(plan.meta['dnssec']['enabled'])
         self.assertTrue(plan.meta['dnssec']['state']['signing'])
 
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not CORE_SUPPORTS_DNSSEC, 'octoDNS core without DNSSEC support')
     def test_plan_already_in_desired_state(self):
         provider = self._provider()
         with requests_mock() as mock:
@@ -1543,6 +1613,8 @@ class TestPowerDnsProviderDnssec(TestCase):
             self.assertIsNone(self._plan(provider, mock, True, signed=True))
             self.assertIsNone(self._plan(provider, mock, False))
 
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not CORE_SUPPORTS_DNSSEC, 'octoDNS core without DNSSEC support')
     def test_plan_presigned(self):
         with requests_mock() as mock:
             self._version(mock)
@@ -1564,6 +1636,8 @@ class TestPowerDnsProviderDnssec(TestCase):
             with self.assertRaises(SupportsException):
                 self._plan(provider, mock, False, presigned=True)
 
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not CORE_SUPPORTS_DNSSEC, 'octoDNS core without DNSSEC support')
     def test_plan_enable_not_capable(self):
         provider = self._provider()
         with requests_mock() as mock:
@@ -1575,6 +1649,8 @@ class TestPowerDnsProviderDnssec(TestCase):
         self.assertIn('xunit.tests.', msg)
         self.assertIn('no DNSSEC-capable backend', msg)
 
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not CORE_SUPPORTS_DNSSEC, 'octoDNS core without DNSSEC support')
     def test_capability_not_probed_when_unneeded(self):
         provider = self._provider()
         with requests_mock() as mock:
@@ -1865,6 +1941,8 @@ class TestPowerDnsProviderDnssec(TestCase):
                 with self.assertRaises(HTTPError):
                     provider._apply(plan)
 
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not CORE_SUPPORTS_DNSSEC, 'octoDNS core without DNSSEC support')
     def test_plan_and_apply_end_to_end(self):
         provider = self._provider(notify=True)
         url = self._zone_url('xunit.tests.')
