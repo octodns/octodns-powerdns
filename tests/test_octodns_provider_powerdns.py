@@ -11,7 +11,7 @@ from requests import HTTPError
 from requests_mock import ANY
 from requests_mock import mock as requests_mock
 
-from octodns.provider import ProviderException
+from octodns.provider import ProviderException, SupportsException
 from octodns.provider.yaml import YamlProvider
 from octodns.record import Record, ValidationError
 from octodns.record.ds import DsValue
@@ -1267,7 +1267,7 @@ class TestPowerDnsProviderDnssec(TestCase):
             )
             self.assertFalse(legacy._is_zone_not_found(err(404, '')))
 
-            # and the legacy path is what dnssec_keys / _dnssec_enabled use
+            # and the legacy path is what dnssec_keys / _dnssec_state use
             mock.get(
                 f'{self._zone_url()}/cryptokeys',
                 status_code=422,
@@ -1355,60 +1355,235 @@ class TestPowerDnsProviderDnssec(TestCase):
             with self.assertRaises(HTTPError):
                 provider.dnssec_keys(zone)
 
-    def test_dnssec_enabled(self):
+    def _zone_json(self, **kwargs):
+        data = loads(EMPTY_TEXT)
+        data.update(kwargs)
+        return data
+
+    def _mock_state(
+        self, mock, name='unit.tests.', keys=None, presigned=False, **zone
+    ):
+        url = self._zone_url(name)
+        mock.get(url, status_code=200, json=self._zone_json(**zone))
+        mock.get(f'{url}/cryptokeys', status_code=200, json=keys or [])
+        # the zone object doesn't report presigned, the metadata does
+        mock.get(
+            f'{url}/metadata/PRESIGNED',
+            status_code=200,
+            json={
+                'kind': 'PRESIGNED',
+                'metadata': ['1'] if presigned else [],
+                'type': 'Metadata',
+            },
+        )
+        return url
+
+    def _cryptokey_gets(self, mock):
+        return [
+            r
+            for r in mock.request_history
+            if r.method == 'GET' and r.path.endswith('/cryptokeys')
+        ]
+
+    def test_dnssec_state(self):
         provider = self._provider()
-        zone = Zone('unit.tests.', [], dnssec={'enabled': False})
+        zone = Zone('unit.tests.', [])
+        inactive = dict(CRYPTOKEYS_SIGNED[0], active=False)
+        with requests_mock() as mock:
+            self._version(mock)
+
+            # unsigned, no keys
+            self._mock_state(mock, dnssec=False)
+            state = provider._dnssec_state(zone)
+            self.assertEqual(
+                {
+                    'signing': False,
+                    'provider_state': 'dnssec=false, presigned=false, '
+                    'active_keys=0, inactive_keys=0',
+                },
+                state,
+            )
+            provider._dnssec_normalize_state(zone, state)
+
+            # signed, one active key
+            self._mock_state(mock, keys=CRYPTOKEYS_SIGNED, dnssec=True)
+            state = provider._dnssec_state(zone)
+            self.assertEqual(
+                {
+                    'signing': True,
+                    'provider_state': 'dnssec=true, presigned=false, '
+                    'active_keys=1, inactive_keys=0',
+                },
+                state,
+            )
+            provider._dnssec_normalize_state(zone, state)
+
+            # unsigned with a leftover inactive key
+            self._mock_state(mock, keys=[inactive], dnssec=False)
+            state = provider._dnssec_state(zone)
+            self.assertFalse(state['signing'])
+            self.assertIn('inactive_keys=1', state['provider_state'])
+            self.assertIn('active_keys=0', state['provider_state'])
+            provider._dnssec_normalize_state(zone, state)
+
+            # missing dnssec key in the zone
+            data = self._zone_json()
+            del data['dnssec']
+            url = self._zone_url()
+            mock.get(url, status_code=200, json=data)
+            self.assertFalse(provider._dnssec_state(zone)['signing'])
+
+            # presigned, even though dnssec is false
+            self._mock_state(mock, dnssec=False, presigned=True)
+            state = provider._dnssec_state(zone)
+            self.assertTrue(state['signing'])
+            self.assertFalse(state['can_stop_signing'])
+            self.assertIn('presigned=true', state['provider_state'])
+            normalized = provider._dnssec_normalize_state(zone, state)
+            self.assertFalse(normalized['can_stop_signing'])
+
+    def test_dnssec_state_ignores_zone_dnssec(self):
+        provider = self._provider()
+        with requests_mock() as mock:
+            self._version(mock)
+            self._mock_state(mock, keys=CRYPTOKEYS_SIGNED, dnssec=True)
+            states = [
+                provider._dnssec_state(Zone('unit.tests.', [], dnssec=dnssec))
+                for dnssec in ({'enabled': True}, {'enabled': False}, {})
+            ]
+        self.assertEqual(states[0], states[1])
+        self.assertEqual(states[0], states[2])
+        self.assertTrue(states[0]['signing'])
+
+    def test_dnssec_state_missing_zone(self):
+        zone = Zone('unit.tests.', [])
+        url = self._zone_url()
+        provider = self._provider()
+        with requests_mock() as mock:
+            self._version(mock, '4.9.20')
+            mock.get(url, status_code=404, text='Not Found')
+            state = provider._dnssec_state(zone)
+            self.assertEqual({'signing': False}, state)
+            provider._dnssec_normalize_state(zone, state)
+            self.assertEqual([], self._cryptokey_gets(mock))
+
+        legacy = self._provider()
+        with requests_mock() as mock:
+            self._version(mock, '4.1.0')
+            mock.get(
+                url,
+                status_code=422,
+                json={'error': "Could not find domain 'unit.tests.'"},
+            )
+            self.assertEqual({'signing': False}, legacy._dnssec_state(zone))
+            self.assertEqual([], self._cryptokey_gets(mock))
+
+    def test_dnssec_state_errors(self):
+        provider = self._provider()
+        zone = Zone('unit.tests.', [])
         url = self._zone_url()
         with requests_mock() as mock:
             self._version(mock)
-            mock.get(url, status_code=200, json={'dnssec': True})
-            self.assertTrue(provider._dnssec_enabled(zone))
-            mock.get(url, status_code=200, json={'dnssec': False})
-            self.assertFalse(provider._dnssec_enabled(zone))
-            # missing key
-            mock.get(url, status_code=200, json={})
-            self.assertFalse(provider._dnssec_enabled(zone))
-            # missing zone
-            mock.get(url, status_code=404, text='Not Found')
-            self.assertFalse(provider._dnssec_enabled(zone))
-            # other errors
             mock.get(url, status_code=500, text='boom')
             with self.assertRaises(HTTPError):
-                provider._dnssec_enabled(zone)
+                provider._dnssec_state(zone)
 
-    def test_capability_check_in_dnssec_enabled(self):
+            mock.get(url, status_code=200, json=self._zone_json())
+            mock.get(f'{url}/metadata/PRESIGNED', status_code=500, text='boom')
+            with self.assertRaises(HTTPError):
+                provider._dnssec_state(zone)
+
+            self._mock_state(mock)
+            mock.get(f'{url}/cryptokeys', status_code=500, text='boom')
+            with self.assertRaises(HTTPError):
+                provider._dnssec_state(zone)
+
+    def _plan(self, provider, mock, enabled, signed=False, **zone):
+        name = 'xunit.tests.'
+        keys = CRYPTOKEYS_SIGNED if signed else []
+        self._mock_state(mock, name, keys=keys, dnssec=signed, **zone)
+        desired = Zone(name, [], dnssec={'enabled': enabled})
+        return provider.plan(desired)
+
+    def test_plan_enable(self):
         provider = self._provider()
-        zone = Zone('unit.tests.', [], dnssec={'enabled': True})
-        url = self._zone_url()
+        zone = Zone('xunit.tests.', [])
+        with requests_mock() as mock:
+            self._version(mock)
+            self._config(mock, launch='gmysql', **{'gmysql-dnssec': 'yes'})
+            plan = self._plan(provider, mock, True)
+            raw = provider._dnssec_state(zone)
+        state = provider._dnssec_normalize_state(zone, raw)
+        self.assertEqual([], plan.changes)
+        self.assertEqual(
+            {
+                'dnssec': {
+                    'state': state,
+                    'enabled': True,
+                    'operations': ['enable'],
+                }
+            },
+            plan.meta,
+        )
+        self.assertFalse(state['signing'])
+
+    def test_plan_disable(self):
+        provider = self._provider()
+        with requests_mock() as mock:
+            self._version(mock)
+            plan = self._plan(provider, mock, False, signed=True)
+        self.assertEqual(['stop_signing'], plan.meta['dnssec']['operations'])
+        self.assertFalse(plan.meta['dnssec']['enabled'])
+        self.assertTrue(plan.meta['dnssec']['state']['signing'])
+
+    def test_plan_already_in_desired_state(self):
+        provider = self._provider()
+        with requests_mock() as mock:
+            self._version(mock)
+            self.assertIsNone(self._plan(provider, mock, True, signed=True))
+            self.assertIsNone(self._plan(provider, mock, False))
+
+    def test_plan_presigned(self):
+        with requests_mock() as mock:
+            self._version(mock)
+            # enabled, nothing to do
+            provider = self._provider()
+            self.assertIsNone(self._plan(provider, mock, True, presigned=True))
+
+            # disabled, leaves it signed with a warning
+            provider = self._provider(strict_supports=False)
+            with self.assertLogs(provider.log, 'WARNING') as logs:
+                self.assertIsNone(
+                    self._plan(provider, mock, False, presigned=True)
+                )
+            self.assertTrue(
+                any('can not be disabled' in o for o in logs.output)
+            )
+
+            provider = self._provider(strict_supports=True)
+            with self.assertRaises(SupportsException):
+                self._plan(provider, mock, False, presigned=True)
+
+    def test_plan_enable_not_capable(self):
+        provider = self._provider()
         with requests_mock() as mock:
             self._version(mock)
             self._config(mock, launch='gmysql', **{'gmysql-dnssec': 'no'})
-            mock.get(url, status_code=200, json={'dnssec': False})
             with self.assertRaises(ProviderException) as ctx:
-                provider._dnssec_enabled(zone)
-            msg = str(ctx.exception)
-            self.assertIn('unit.tests.', msg)
-            self.assertIn('no DNSSEC-capable backend', msg)
-
-            # missing zone is treated as not enabled too
-            mock.get(url, status_code=404, text='Not Found')
-            with self.assertRaises(ProviderException):
-                provider._dnssec_enabled(zone)
+                self._plan(provider, mock, True)
+        msg = str(ctx.exception)
+        self.assertIn('xunit.tests.', msg)
+        self.assertIn('no DNSSEC-capable backend', msg)
 
     def test_capability_not_probed_when_unneeded(self):
-        zone_on = Zone('unit.tests.', [], dnssec={'enabled': True})
-        zone_off = Zone('unit.tests.', [], dnssec={'enabled': False})
-        url = self._zone_url()
         provider = self._provider()
         with requests_mock() as mock:
             self._version(mock)
             self._config(mock, launch='gmysql', **{'gmysql-dnssec': 'no'})
             # already enabled, no probe
-            mock.get(url, status_code=200, json={'dnssec': True})
-            self.assertTrue(provider._dnssec_enabled(zone_on))
+            self.assertIsNone(self._plan(provider, mock, True, signed=True))
             # disabling, no probe
-            mock.get(url, status_code=200, json={'dnssec': False})
-            self.assertFalse(provider._dnssec_enabled(zone_off))
+            self.assertIsNotNone(self._plan(provider, mock, False, signed=True))
             self.assertFalse(
                 [r for r in mock.request_history if r.path.endswith('/config')]
             )
@@ -1494,46 +1669,54 @@ class TestPowerDnsProviderDnssec(TestCase):
         self.assertFalse(capable(launch=''))
         self.assertFalse(capable())
 
-    def _dnssec_plan(self, desired_zone, existing_zone, enabled):
+    def _apply_plan(self, provider, operations, desired=None):
         from octodns.provider.plan import Plan
 
+        zone = desired or Zone('unit.tests.', [])
         return Plan(
-            existing=existing_zone,
-            desired=desired_zone,
+            existing=zone,
+            desired=zone,
             changes=[],
             exists=True,
             meta={
                 'dnssec': {
-                    'enabled': {'existing': not enabled, 'desired': enabled}
+                    'state': {'signing': False},
+                    'enabled': True,
+                    'operations': operations,
                 }
             },
         )
 
+    def _api_history(self, mock):
+        return [
+            (r.method, r.path.split('/localhost')[1])
+            for r in mock.request_history
+            if '/zones' in r.path
+        ]
+
     def test_apply_enable(self):
-        provider = self._provider()
-        zone = Zone('unit.tests.', [], dnssec={'enabled': True})
-        plan = self._dnssec_plan(zone, zone, True)
+        provider = self._provider(notify=True)
+        plan = self._apply_plan(provider, ['enable'])
         url = self._zone_url()
+        path = url.split('8081')[1].lower().split('/localhost')[1]
         with requests_mock() as mock:
             self._version(mock)
             mock.patch(url, status_code=204)
             mock.put(url, status_code=204)
+            mock.put(f'{url}/notify', status_code=200)
             mock.get(
                 f'{url}/cryptokeys', status_code=200, json=CRYPTOKEYS_SIGNED
             )
             with self.assertLogs(provider.log, 'INFO') as logs:
                 provider._apply(plan)
-            history = [
-                (r.method, r.path)
-                for r in mock.request_history
-                if r.path.startswith('/api/v1/servers/localhost/zones')
-            ]
+            history = self._api_history(mock)
             put = [r for r in mock.request_history if r.method == 'PUT'][0]
         self.assertEqual(
             [
-                ('PATCH', url.split('8081')[1].lower()),
-                ('PUT', url.split('8081')[1].lower()),
-                ('GET', f'{url.split("8081")[1].lower()}/cryptokeys'),
+                ('PATCH', path),
+                ('PUT', path),
+                ('PUT', f'{path}/notify'),
+                ('GET', f'{path}/cryptokeys'),
             ],
             history,
         )
@@ -1541,33 +1724,11 @@ class TestPowerDnsProviderDnssec(TestCase):
         output = '\n'.join(logs.output)
         self.assertIn('key 53774', output)
         self.assertIn('53774 13 2 3c4d2304', output)
+        self.assertIn('once this provider is serving', output)
 
-    def test_apply_disable(self):
+    def test_apply_enable_creates_zone_first(self):
         provider = self._provider()
-        zone = Zone('unit.tests.', [], dnssec={'enabled': False})
-        plan = self._dnssec_plan(zone, zone, False)
-        url = self._zone_url()
-        with requests_mock() as mock:
-            self._version(mock)
-            mock.patch(url, status_code=204)
-            mock.put(url, status_code=204)
-            with self.assertLogs(provider.log, 'WARNING') as logs:
-                provider._apply(plan)
-            puts = [r for r in mock.request_history if r.method == 'PUT']
-            gets = [
-                r
-                for r in mock.request_history
-                if r.path.endswith('/cryptokeys')
-            ]
-        self.assertEqual(1, len(puts))
-        self.assertEqual({'dnssec': False}, loads(puts[0].body))
-        self.assertEqual([], gets)
-        self.assertTrue(any('disabling DNSSEC' in o for o in logs.output))
-
-    def test_apply_creates_zone_before_dnssec(self):
-        provider = self._provider()
-        zone = Zone('unit.tests.', [], dnssec={'enabled': True})
-        plan = self._dnssec_plan(zone, zone, True)
+        plan = self._apply_plan(provider, ['enable'])
         url = self._zone_url()
         with requests_mock() as mock:
             self._version(mock)
@@ -1583,29 +1744,101 @@ class TestPowerDnsProviderDnssec(TestCase):
             ]
         self.assertEqual(['PATCH', 'POST', 'PUT', 'GET'], order)
 
+    def test_apply_enable_key_report_failure(self):
+        provider = self._provider(notify=True)
+        plan = self._apply_plan(provider, ['enable'])
+        url = self._zone_url()
+        with requests_mock() as mock:
+            self._version(mock)
+            mock.patch(url, status_code=204)
+            mock.put(url, status_code=204)
+            mock.put(f'{url}/notify', status_code=200)
+            mock.get(f'{url}/cryptokeys', status_code=500, text='boom')
+            with self.assertLogs(provider.log, 'WARNING') as logs:
+                provider._apply(plan)
+            methods = [
+                (r.method, r.path.endswith('/notify'))
+                for r in mock.request_history
+                if '/zones' in r.path
+            ]
+        self.assertEqual(
+            [('PATCH', False), ('PUT', False), ('PUT', True), ('GET', False)],
+            methods,
+        )
+        self.assertTrue(any('keys could not be read' in o for o in logs.output))
+
+    def test_apply_stop_signing(self):
+        provider = self._provider()
+        plan = self._apply_plan(provider, ['stop_signing'])
+        url = self._zone_url()
+        with requests_mock() as mock:
+            self._version(mock)
+            mock.patch(url, status_code=204)
+            mock.put(url, status_code=204)
+            with self.assertLogs(provider.log, 'WARNING') as logs:
+                provider._apply(plan)
+            puts = [r for r in mock.request_history if r.method == 'PUT']
+            gets = self._cryptokey_gets(mock)
+        self.assertEqual(1, len(puts))
+        self.assertEqual({'dnssec': False}, loads(puts[0].body))
+        self.assertEqual([], gets)
+        self.assertTrue(any('disabling DNSSEC' in o for o in logs.output))
+
     def test_apply_without_dnssec_meta(self):
+        from types import SimpleNamespace
+
         from octodns.provider.plan import Plan
 
         provider = self._provider()
         zone = Zone('unit.tests.', [])
         url = self._zone_url()
-        for meta in (None, {}, {'other': True}):
-            plan = Plan(
-                existing=zone, desired=zone, changes=[], exists=True, meta=meta
+        plans = [
+            SimpleNamespace(desired=zone, changes=[], exists=True),
+            SimpleNamespace(desired=zone, changes=[], exists=True, meta=None),
+        ]
+        for meta in ({}, {'other': True}):
+            plans.append(
+                Plan(
+                    existing=zone,
+                    desired=zone,
+                    changes=[],
+                    exists=True,
+                    meta=meta,
+                )
             )
+        for plan in plans:
             with requests_mock() as mock:
                 self._version(mock)
                 mock.patch(url, status_code=204)
                 mock.put(ANY, status_code=204)
                 provider._apply(plan)
                 self.assertEqual(
-                    [], [r for r in mock.request_history if r.method == 'PUT']
+                    ['PATCH'],
+                    [
+                        r.method
+                        for r in mock.request_history
+                        if '/zones' in r.path
+                    ],
                 )
+
+    def test_apply_unsupported_operation(self):
+        provider = self._provider()
+        plan = self._apply_plan(provider, ['withdraw_ds'])
+        url = self._zone_url()
+        with requests_mock() as mock:
+            self._version(mock)
+            mock.patch(url, status_code=204)
+            mock.put(ANY, status_code=204)
+            with self.assertRaises(ProviderException) as ctx:
+                provider._apply(plan)
+            self.assertEqual(
+                [], [r for r in mock.request_history if r.method == 'PUT']
+            )
+        self.assertIn('withdraw_ds', str(ctx.exception))
 
     def test_apply_enable_no_backend(self):
         provider = self._provider()
-        zone = Zone('unit.tests.', [], dnssec={'enabled': True})
-        plan = self._dnssec_plan(zone, zone, True)
+        plan = self._apply_plan(provider, ['enable'])
         url = self._zone_url()
         with requests_mock() as mock:
             self._version(mock)
@@ -1619,8 +1852,7 @@ class TestPowerDnsProviderDnssec(TestCase):
 
     def test_apply_dnssec_other_errors(self):
         provider = self._provider()
-        zone = Zone('unit.tests.', [], dnssec={'enabled': True})
-        plan = self._dnssec_plan(zone, zone, True)
+        plan = self._apply_plan(provider, ['enable'])
         url = self._zone_url()
         for status, body in (
             (500, {'error': 'boom'}),
@@ -1633,41 +1865,20 @@ class TestPowerDnsProviderDnssec(TestCase):
                 with self.assertRaises(HTTPError):
                     provider._apply(plan)
 
-    def test_apply_notify_after_dnssec(self):
-        provider = self._provider(notify=True)
-        zone = Zone('unit.tests.', [], dnssec={'enabled': False})
-        plan = self._dnssec_plan(zone, zone, False)
-        url = self._zone_url()
-        with requests_mock() as mock:
-            self._version(mock)
-            mock.patch(url, status_code=204)
-            mock.put(url, status_code=204)
-            mock.put(f'{url}/notify', status_code=200)
-            provider._apply(plan)
-            puts = [r.path for r in mock.request_history if r.method == 'PUT']
-        self.assertEqual(2, len(puts))
-        self.assertTrue(puts[1].endswith('/notify'))
-
     def test_plan_and_apply_end_to_end(self):
-        provider = self._provider()
-        desired = Zone('xunit.tests.', [], dnssec={'enabled': True})
+        provider = self._provider(notify=True)
         url = self._zone_url('xunit.tests.')
         with requests_mock() as mock:
             self._version(mock)
             self._config(mock, launch='gmysql', **{'gmysql-dnssec': 'yes'})
-            mock.get(url, status_code=200, text=EMPTY_TEXT)
-            plan = provider.plan(desired)
-            self.assertIsNotNone(plan)
-            self.assertEqual([], plan.changes)
-            self.assertEqual(
-                {'dnssec': {'enabled': {'existing': False, 'desired': True}}},
-                plan.meta,
-            )
+            plan = self._plan(provider, mock, True)
+            self.assertEqual(['enable'], plan.meta['dnssec']['operations'])
 
             mock.patch(url, status_code=204)
             mock.put(url, status_code=204)
-            mock.get(f'{url}/cryptokeys', status_code=200, json=[])
+            mock.put(f'{url}/notify', status_code=200)
             provider.apply(plan)
             puts = [r for r in mock.request_history if r.method == 'PUT']
-        self.assertEqual(1, len(puts))
+        self.assertEqual(2, len(puts))
         self.assertEqual({'dnssec': True}, loads(puts[0].body))
+        self.assertTrue(puts[1].path.endswith('/notify'))

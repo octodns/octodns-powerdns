@@ -5,6 +5,8 @@
 #
 
 from os import environ
+from shlex import split
+from subprocess import run
 from unittest import TestCase, skipUnless
 
 from dns.dnssec import key_id
@@ -13,6 +15,7 @@ from dns.query import udp
 from dns.rdatatype import DNSKEY, RRSIG
 from requests import HTTPError
 
+from octodns.provider import SupportsException
 from octodns.record import Record
 from octodns.zone import Zone
 
@@ -83,11 +86,29 @@ class TestPowerDnsDnssecIntegration(TestCase):
         # then signs it
         plan = self._sync(self._desired(True))
         self.assertEqual(
-            {'dnssec': {'enabled': {'existing': False, 'desired': True}}},
-            plan.meta,
+            {
+                'enabled': True,
+                'operations': ['enable'],
+                'state': {
+                    'signing': False,
+                    'ds_withdrawal_requested': False,
+                    'parent_ds_seen': None,
+                    'in_progress': False,
+                    'can_stop_signing': True,
+                    'provider_state': None,
+                },
+            },
+            plan.meta['dnssec'],
         )
         self.assertEqual(1, len(plan.changes))
-        self.assertTrue(provider._dnssec_enabled(lookup))
+        self.assertEqual(
+            {
+                'signing': True,
+                'provider_state': 'dnssec=true, presigned=false, '
+                'active_keys=1, inactive_keys=0',
+            },
+            provider._dnssec_state(lookup),
+        )
         self.assertTrue(self._signed_answer(f'www.{ZONE_NAME}'))
 
         keys = provider.dnssec_keys(lookup)
@@ -148,12 +169,10 @@ class TestPowerDnsDnssecIntegration(TestCase):
             )
         )
         plan = self._sync(disable)
-        self.assertEqual(
-            {'dnssec': {'enabled': {'existing': True, 'desired': False}}},
-            plan.meta,
-        )
+        self.assertEqual(['stop_signing'], plan.meta['dnssec']['operations'])
+        self.assertTrue(plan.meta['dnssec']['state']['signing'])
         self.assertEqual([], plan.changes)
-        self.assertFalse(provider._dnssec_enabled(lookup))
+        self.assertFalse(provider._dnssec_state(lookup)['signing'])
         # disabling deletes the keys
         self.assertEqual([], provider.dnssec_keys(lookup))
         self.assertEqual([], self._served_key_tags())
@@ -175,7 +194,7 @@ class TestPowerDnsDnssecIntegration(TestCase):
     def test_unconfigured_leaves_signing_alone(self):
         provider = self.provider
         self._sync(self._desired(True))
-        self.assertTrue(provider._dnssec_enabled(Zone(ZONE_NAME, [])))
+        self.assertTrue(provider._dnssec_state(Zone(ZONE_NAME, []))['signing'])
 
         # no dnssec config means no opinion
         desired = Zone(ZONE_NAME, [])
@@ -185,9 +204,73 @@ class TestPowerDnsDnssecIntegration(TestCase):
             )
         )
         self.assertIsNone(provider.plan(desired))
-        self.assertTrue(provider._dnssec_enabled(Zone(ZONE_NAME, [])))
+        self.assertTrue(provider._dnssec_state(Zone(ZONE_NAME, []))['signing'])
 
     def test_missing_zone(self):
         lookup = Zone(ZONE_NAME, [])
-        self.assertFalse(self.provider._dnssec_enabled(lookup))
+        self.assertEqual(
+            {'signing': False}, self.provider._dnssec_state(lookup)
+        )
         self.assertEqual([], self.provider.dnssec_keys(lookup))
+
+    def test_leftover_inactive_key(self):
+        provider = self.provider
+        lookup = Zone(ZONE_NAME, [])
+        self._sync(self._desired(True))
+        old = provider.dnssec_keys(lookup)[0]
+
+        # deactivating the only key makes PowerDNS report the zone unsigned,
+        # but the key stays
+        provider._put(
+            f'zones/{ZONE_NAME}/cryptokeys/{self._key_id(old)}',
+            data={'active': False},
+        )
+        state = provider._dnssec_state(lookup)
+        self.assertFalse(state['signing'])
+        self.assertEqual(
+            'dnssec=false, presigned=false, active_keys=0, inactive_keys=1',
+            state['provider_state'],
+        )
+
+        # enabling adds a new active key alongside the inactive one
+        plan = self._sync(self._desired(True))
+        self.assertEqual(['enable'], plan.meta['dnssec']['operations'])
+        keys = provider.dnssec_keys(lookup)
+        self.assertEqual(
+            [False, True],
+            [k['active'] for k in sorted(keys, key=lambda k: k['active'])],
+        )
+        self.assertIn(old['key_tag'], [k['key_tag'] for k in keys])
+        self.assertEqual(
+            'dnssec=true, presigned=false, active_keys=1, inactive_keys=1',
+            provider._dnssec_state(lookup)['provider_state'],
+        )
+
+    def _key_id(self, key):
+        # dnssec_keys doesn't expose PowerDNS's key ids, find it by DNSKEY
+        resp = self.provider._get(f'zones/{ZONE_NAME}/cryptokeys')
+        for cryptokey in resp.json():
+            if cryptokey['dnskey'].endswith(key['public_key']):
+                return cryptokey['id']
+
+    def test_presigned(self):
+        provider = self.provider
+        lookup = Zone(ZONE_NAME, [])
+        self._sync(self._desired(False))
+        # the API refuses to write PRESIGNED metadata, use pdnsutil
+        pdnsutil = environ.get('POWERDNS_INTEGRATION_PDNSUTIL')
+        if not pdnsutil:
+            self.skipTest('POWERDNS_INTEGRATION_PDNSUTIL is not set')
+        run(split(pdnsutil) + ['set-presigned', ZONE_NAME], check=True)
+
+        state = provider._dnssec_state(lookup)
+        self.assertTrue(state['signing'])
+        self.assertFalse(state['can_stop_signing'])
+        self.assertIn('presigned=true', state['provider_state'])
+
+        # no signing changes are planned in either direction
+        self.assertIsNone(provider.plan(self._desired(True)))
+        with self.assertRaises(SupportsException):
+            provider.plan(self._desired(False))
+        provider.strict_supports = False
+        self.assertIsNone(provider.plan(self._desired(False)))

@@ -886,16 +886,19 @@ class PowerDnsBaseProvider(BaseProvider):
                 raise
             self.log.debug('_apply:   created')
 
-        # signing changes come after records are written so that a zone that
-        # doesn't exist yet is created first, see _plan_dnssec_meta in core
-        dnssec = (plan.meta or {}).get('dnssec')
-        if dnssec:
-            self._apply_dnssec(
-                desired, encoded_name, dnssec['enabled']['desired']
-            )
+        # DNSSEC operations come after records are written so that a zone
+        # that doesn't exist yet is created first. Plan.meta only exists from
+        # octoDNS 1.11.
+        meta = getattr(plan, 'meta', None) or {}
+        operations = meta.get('dnssec', {}).get('operations', [])
+        for operation in operations:
+            self._apply_dnssec_operation(desired, encoded_name, operation)
 
         if self.notify:
             self._request_notify(encoded_name)
+
+        if self.DNSSEC_OP_ENABLE in operations:
+            self._report_dnssec_keys(desired)
 
         self.log.debug('_apply:   complete')
 
@@ -942,38 +945,70 @@ class PowerDnsBaseProvider(BaseProvider):
                 return True
         return False
 
-    def _dnssec_enabled(self, zone):
-        self.log.debug('_dnssec_enabled: zone=%s', zone.decoded_name)
+    def _dnssec_state(self, zone):
+        self.log.debug('_dnssec_state: zone=%s', zone.decoded_name)
         encoded_name = _encode_zone_name(zone.name)
         try:
             resp = self._get(f'zones/{encoded_name}')
         except HTTPError as e:
             if not self._is_zone_not_found(e):
                 raise
-            enabled = False
-        else:
-            # PowerDNS derives this from the zone having at least one active
-            # key, or from it being presigned
-            enabled = resp.json().get('dnssec', False)
+            # a zone that doesn't exist yet isn't signed
+            return {'signing': False}
+        dnssec = resp.json().get('dnssec', False)
+        # the zone object doesn't include presigned, at least through 4.9, so
+        # read the metadata. PowerDNS treats a value of 1 as presigned.
+        resp = self._get(f'zones/{encoded_name}/metadata/PRESIGNED')
+        presigned = '1' in resp.json().get('metadata', [])
 
-        if zone.dnssec.get('enabled') and not enabled:
-            # we're going to be asked to enable signing, check that the server
-            # can do it so the problem shows up in the plan rather than half
-            # way through an apply
-            if not self.dnssec_capable:
-                raise ProviderException(
-                    f'{zone.decoded_name}: unable to enable DNSSEC, the '
-                    f'PowerDNS server at {self.host} has no DNSSEC-capable '
-                    'backend configured, e.g. gmysql-dnssec=yes'
-                )
+        # PowerDNS derives dnssec from the zone having at least one active key
+        # (or being presigned), so inactive keys left behind, e.g. from a
+        # rollover or a manually deactivated key, don't show up in it. Count
+        # them so they're visible in the plan.
+        resp = self._get(f'zones/{encoded_name}/cryptokeys')
+        cryptokeys = resp.json()
+        active = sum(1 for k in cryptokeys if k.get('active'))
+        inactive = len(cryptokeys) - active
 
-        self.log.debug('_dnssec_enabled:   enabled=%s', enabled)
-        return enabled
+        state = {
+            'signing': dnssec,
+            'provider_state': (
+                f'dnssec={str(dnssec).lower()}, '
+                f'presigned={str(presigned).lower()}, '
+                f'active_keys={active}, inactive_keys={inactive}'
+            ),
+        }
+        if presigned:
+            # a presigned zone is served with the signatures its primary
+            # provided and PowerDNS doesn't sign it. Enabling fails, and
+            # disabling deletes any keys and the presigned flag, so octoDNS
+            # doesn't change its signing.
+            state['signing'] = True
+            state['can_stop_signing'] = False
+        self.log.debug('_dnssec_state:   state=%s', state)
+        return state
+
+    def _dnssec_operations(self, zone, state, enabled):
+        # core's default sequence is right for PowerDNS: there's no DS
+        # withdrawal step and signing is all or nothing. A presigned zone
+        # reports signing with can_stop_signing False, which the default
+        # turns into no operations. The override only adds a check that the
+        # server can sign so that a misconfiguration shows up in the plan
+        # rather than half way through an apply.
+        operations = super()._dnssec_operations(zone, state, enabled)
+        if self.DNSSEC_OP_ENABLE in operations and not self.dnssec_capable:
+            raise ProviderException(
+                f'{zone.decoded_name}: unable to enable DNSSEC, the '
+                f'PowerDNS server at {self.host} has no DNSSEC-capable '
+                'backend configured, e.g. gmysql-dnssec=yes'
+            )
+        return operations
 
     def dnssec_keys(self, zone):
         '''
         Return the zone's DNSSEC keys in a normalized form, an empty list if
-        the zone doesn't exist or isn't signed.
+        the zone doesn't exist or has no keys. An unsigned zone can still have
+        inactive keys.
 
         Each key is a dict with `flags`, `protocol`, `algorithm`, `public_key`,
         and `key_tag`, the DNSKEY data, plus `key_type` (`csk`, `ksk`, or
@@ -982,7 +1017,8 @@ class PowerDnsBaseProvider(BaseProvider):
         CSKs, have DS entries.
 
         This uses the cryptokeys list endpoint, which never includes private
-        key material.
+        key material. It's read-only and independent of apply. `DsValue`'s
+        rdata methods need octoDNS 1.22 or later.
         '''
         self.log.debug('dnssec_keys: zone=%s', zone.decoded_name)
         encoded_name = _encode_zone_name(zone.name)
@@ -1025,16 +1061,24 @@ class PowerDnsBaseProvider(BaseProvider):
         keys.sort(key=lambda k: (-k['flags'], k['key_tag']))
         return keys
 
-    def _apply_dnssec(self, desired, encoded_name, enabled):
+    def _apply_dnssec_operation(self, desired, encoded_name, operation):
         name = desired.decoded_name
-        if enabled:
-            self.log.info('_apply_dnssec: enabling DNSSEC for %s', name)
-        else:
+        if operation == self.DNSSEC_OP_ENABLE:
+            self.log.info('_apply: enabling DNSSEC for %s', name)
+            enabled = True
+        elif operation == self.DNSSEC_OP_STOP_SIGNING:
             self.log.warning(
-                '_apply_dnssec: disabling DNSSEC for %s, PowerDNS deletes '
-                'all of its keys; enabling it again generates new keys and '
-                'needs a new DS at the parent',
+                '_apply: disabling DNSSEC for %s, PowerDNS deletes all of '
+                'its keys; enabling it again generates new keys and needs a '
+                'new DS at the parent',
                 name,
+            )
+            enabled = False
+        else:
+            # withdraw_ds isn't planned, SUPPORTS_DNSSEC_DS_WITHDRAWAL is
+            # False
+            raise ProviderException(
+                f'{name}: unsupported DNSSEC operation {operation}'
             )
 
         try:
@@ -1051,27 +1095,41 @@ class PowerDnsBaseProvider(BaseProvider):
                     f'configured, e.g. gmysql-dnssec=yes: {error}'
                 ) from e
             self.log.error(
-                '_apply_dnssec:   status=%d, text=%s',
+                '_apply:   status=%d, text=%s',
                 e.response.status_code,
                 e.response.text,
             )
             raise
 
-        if enabled:
-            for key in self.dnssec_keys(desired):
+    def _report_dnssec_keys(self, desired):
+        # best effort, the keys are always available from dnssec_keys, so a
+        # failure here mustn't fail an apply that has already made its changes
+        name = desired.decoded_name
+        try:
+            keys = self.dnssec_keys(desired)
+        except Exception as e:
+            self.log.warning(
+                '_apply: DNSSEC is enabled for %s, but its keys could not be '
+                'read (%s); retrieve them later with dnssec_keys',
+                name,
+                e,
+            )
+            return
+        for key in keys:
+            self.log.info(
+                '_apply:   %s key %d, algorithm %d, active=%s',
+                key['key_type'],
+                key['key_tag'],
+                key['algorithm'],
+                key['active'],
+            )
+            for ds in key['ds']:
                 self.log.info(
-                    '_apply_dnssec:   %s key %d, algorithm %d, active=%s',
-                    key['key_type'],
-                    key['key_tag'],
-                    key['algorithm'],
-                    key['active'],
+                    '_apply:     DS for %s, add it at the parent once this '
+                    'provider is serving the zone\'s delegation: %s',
+                    name,
+                    ds.to_rdata_text(),
                 )
-                for ds in key['ds']:
-                    self.log.info(
-                        '_apply_dnssec:     DS for the parent of %s: %s',
-                        name,
-                        ds.to_rdata_text(),
-                    )
 
     def _request_notify(self, zoneid):
         self.log.debug('_request_notify: requesting notification: %s', zoneid)

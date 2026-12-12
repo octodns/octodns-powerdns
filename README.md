@@ -150,8 +150,10 @@ zones:
 Enabling sets the zone's `dnssec` flag through the API. PowerDNS generates the
 keys using its `default-ksk-algorithm` and `default-zsk-algorithm` settings.
 With PowerDNS's defaults, that's a single ECDSAP256SHA256 (algorithm 13)
-combined signing key. The DS records for the parent are logged when signing is
-enabled.
+combined signing key. After enabling, the keys and the DS records for the
+parent are logged. Add the DS at the parent once this provider is serving the
+zone's delegation. The provider's `dnssec_keys(zone)` method returns the keys
+and DS records at any time.
 
 > [!WARNING]
 > Disabling signing deletes all of the zone's keys. Enabling it again
@@ -165,6 +167,13 @@ Requirements and behavior:
 - PowerDNS rectifies a signed zone after each API change when
   `default-api-rectify` is `yes`, which is the default. If you've turned it
   off, you need to rectify the zone yourself after changes.
+- octoDNS doesn't change signing on a presigned zone, whose signatures come
+  from its primary. Enabling is a no-op, and disabling is refused, or skipped
+  with a warning when `strict_supports` is off. In PowerDNS, disabling would
+  delete the zone's keys and its presigned flag.
+- Plans show the zone's active and inactive key counts. Inactive keys, e.g.
+  left over from a rollover, don't count as signing, and enabling adds a new
+  key alongside them without removing them.
 - NSEC3 and key algorithms aren't managed by octoDNS. Use PowerDNS's settings
   or API for them.
 

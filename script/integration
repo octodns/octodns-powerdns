@@ -75,6 +75,8 @@ export POWERDNS_INTEGRATION_HOST=127.0.0.1
 export POWERDNS_INTEGRATION_API_PORT="${API_PORT}"
 export POWERDNS_INTEGRATION_DNS_PORT="${DNS_PORT}"
 export POWERDNS_INTEGRATION_API_KEY="${API_KEY}"
+# for server state the API can't set, e.g. presigned zones
+export POWERDNS_INTEGRATION_PDNSUTIL="${RT} exec ${PDNS} pdnsutil"
 
 echo "## running tests"
 pytest tests/integration "$@"
