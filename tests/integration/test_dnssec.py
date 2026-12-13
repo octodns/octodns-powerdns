@@ -121,18 +121,19 @@ class TestPowerDnsDnssecIntegration(TestCase):
         self.assertEqual(1, len(keys))
         key = keys[0]
         # PowerDNS's defaults: a single ECDSAP256SHA256 combined signing key
-        self.assertEqual('csk', key['key_type'])
-        self.assertEqual(257, key['flags'])
-        self.assertEqual(3, key['protocol'])
-        self.assertEqual(13, key['algorithm'])
-        self.assertTrue(key['active'])
-        self.assertTrue(key['published'])
+        self.assertEqual('csk', key['role'])
+        self.assertEqual('active', key['state'])
+        self.assertEqual(257, key['dnskey'].flags)
+        self.assertEqual(3, key['dnskey'].protocol)
+        self.assertEqual(13, key['dnskey'].algorithm)
         self.assertEqual([key['key_tag']], self._served_key_tags())
-        # every DS points at the key, at least SHA-256 is present
-        self.assertTrue(key['ds'])
-        self.assertEqual({key['key_tag']}, {ds.key_tag for ds in key['ds']})
-        self.assertEqual({13}, {ds.algorithm for ds in key['ds']})
-        self.assertIn(2, {ds.digest_type for ds in key['ds']})
+        # core computes a SHA-256 DS, it matches the one PowerDNS computes
+        self.assertEqual(1, len(key['ds']))
+        ds = key['ds'][0]
+        self.assertEqual(
+            (key['key_tag'], 13, 2), (ds.key_tag, ds.algorithm, ds.digest_type)
+        )
+        self.assertIn(ds.to_rdata_text(), self._powerdns_ds())
 
         # nothing to do the second time around
         self.assertIsNone(provider.plan(self._desired(True)))
@@ -161,7 +162,7 @@ class TestPowerDnsDnssecIntegration(TestCase):
         keys = provider.dnssec_keys(lookup)
         # PowerDNS derives keytype, the combined key is reported as a KSK once
         # there's a separate ZSK
-        self.assertEqual(['ksk', 'zsk'], [k['key_type'] for k in keys])
+        self.assertEqual(['ksk', 'zsk'], [k['role'] for k in keys])
         self.assertEqual([], keys[1]['ds'])
         self.assertEqual(
             sorted(k['key_tag'] for k in keys), self._served_key_tags()
@@ -242,9 +243,10 @@ class TestPowerDnsDnssecIntegration(TestCase):
         plan = self._sync(self._desired(True))
         self.assertEqual(['enable'], plan.meta['dnssec']['operations'])
         keys = provider.dnssec_keys(lookup)
+        # an inactive key that's still published can't be told apart from
+        # one pre-published for a rollover
         self.assertEqual(
-            [False, True],
-            [k['active'] for k in sorted(keys, key=lambda k: k['active'])],
+            ['active', 'published'], sorted(k['state'] for k in keys)
         )
         self.assertIn(old['key_tag'], [k['key_tag'] for k in keys])
         self.assertEqual(
@@ -252,11 +254,17 @@ class TestPowerDnsDnssecIntegration(TestCase):
             provider._dnssec_state(lookup)['provider_state'],
         )
 
+    def _powerdns_ds(self):
+        resp = self.provider._get(f'zones/{ZONE_NAME}/cryptokeys')
+        return [
+            ds for cryptokey in resp.json() for ds in cryptokey.get('ds', [])
+        ]
+
     def _key_id(self, key):
         # dnssec_keys doesn't expose PowerDNS's key ids, find it by DNSKEY
         resp = self.provider._get(f'zones/{ZONE_NAME}/cryptokeys')
         for cryptokey in resp.json():
-            if cryptokey['dnskey'].endswith(key['public_key']):
+            if cryptokey['dnskey'].endswith(key['dnskey'].public_key):
                 return cryptokey['id']
 
     def test_presigned(self):

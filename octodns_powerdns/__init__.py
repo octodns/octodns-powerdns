@@ -3,7 +3,6 @@
 #
 
 import logging
-from base64 import b64decode
 from operator import itemgetter
 from urllib.parse import quote_plus
 
@@ -13,7 +12,6 @@ from octodns import __VERSION__ as octodns_version
 from octodns.provider import ProviderException
 from octodns.provider.base import BaseProvider
 from octodns.record import Record
-from octodns.record.ds import DsValue
 
 try:  # pragma: no cover
     from octodns.record.https import HttpsValue
@@ -46,19 +44,6 @@ def _encode_zone_name(name):
     # argument. The output of "/api/v1/servers/localhost/zones" still shows the
     # zone URL with "=2F")
     return quote_plus(name).replace('%', '=')
-
-
-def _dnskey_key_tag(flags, protocol, algorithm, public_key):
-    # RFC 4034 Appendix B, computed over the DNSKEY RDATA. Algorithm 1
-    # (RSA/MD5) uses a different calculation, but PowerDNS can't sign with it.
-    rdata = bytes((flags >> 8, flags & 0xFF, protocol, algorithm)) + b64decode(
-        public_key
-    )
-    acc = 0
-    for i, byte in enumerate(rdata):
-        acc += byte if i & 1 else byte << 8
-    acc += (acc >> 16) & 0xFFFF
-    return acc & 0xFFFF
 
 
 # Launch backends that can hold DNSSEC keys and the setting that has to be set
@@ -897,7 +882,8 @@ class PowerDnsBaseProvider(BaseProvider):
             self._request_notify(encoded_name)
 
         if self.DNSSEC_OPERATION_ENABLE in operations:
-            self._report_dnssec_keys(desired)
+            # best effort, never raises, the apply has already succeeded
+            self._dnssec_log_ds(desired)
 
         self.log.debug('_apply:   complete')
 
@@ -954,7 +940,7 @@ class PowerDnsBaseProvider(BaseProvider):
                 raise
             # a zone that doesn't exist yet isn't signed
             return {'signing': False}
-        dnssec = resp.json().get('dnssec', False)
+        dnssec = resp.json().get('dnssec') is True
         # the zone object doesn't include presigned, at least through 4.9, so
         # read the metadata. PowerDNS treats a value of 1 as presigned.
         resp = self._get(f'zones/{encoded_name}/metadata/PRESIGNED')
@@ -1006,23 +992,10 @@ class PowerDnsBaseProvider(BaseProvider):
             )
         return operations
 
-    def dnssec_keys(self, zone):
-        '''
-        Return the zone's DNSSEC keys in a normalized form, an empty list if
-        the zone doesn't exist or has no keys. An unsigned zone can still have
-        inactive keys.
-
-        Each key is a dict with `flags`, `protocol`, `algorithm`, `public_key`,
-        and `key_tag`, the DNSKEY data, plus `key_type` (`csk`, `ksk`, or
-        `zsk`), `active`, `published`, and `ds`, a list of `DsValue` for every
-        digest type the server provides. Only keys with the SEP flag, KSKs and
-        CSKs, have DS entries.
-
-        This uses the cryptokeys list endpoint, which never includes private
-        key material. It's read-only and independent of apply. `DsValue`'s
-        rdata methods need octoDNS 1.22 or later.
-        '''
-        self.log.debug('dnssec_keys: zone=%s', zone.decoded_name)
+    def _dnssec_keys(self, zone):
+        # The cryptokeys list endpoint never includes private key material.
+        # A zone that doesn't exist yet has no keys.
+        self.log.debug('_dnssec_keys: zone=%s', zone.decoded_name)
         encoded_name = _encode_zone_name(zone.name)
         try:
             resp = self._get(f'zones/{encoded_name}/cryptokeys')
@@ -1033,35 +1006,37 @@ class PowerDnsBaseProvider(BaseProvider):
 
         keys = []
         for cryptokey in resp.json():
-            flags, protocol, algorithm, public_key = cryptokey['dnskey'].split(
-                ' ', 3
-            )
-            flags = int(flags)
-            protocol = int(protocol)
-            algorithm = int(algorithm)
-            keys.append(
-                {
-                    'flags': flags,
-                    'protocol': protocol,
-                    'algorithm': algorithm,
-                    'public_key': public_key,
-                    'key_tag': _dnskey_key_tag(
-                        flags, protocol, algorithm, public_key
-                    ),
-                    'key_type': cryptokey['keytype'],
-                    'active': cryptokey['active'],
-                    # older versions don't report published, keys were
-                    # published unless they were inactive
-                    'published': cryptokey.get('published', True),
-                    'ds': [
-                        DsValue(DsValue.from_rdata_text(ds))
-                        for ds in cryptokey.get('ds', [])
-                    ],
-                }
-            )
-
-        keys.sort(key=lambda k: (-k['flags'], k['key_tag']))
+            dnskey = cryptokey.get('dnskey')
+            if not dnskey:
+                # no public key to report
+                continue
+            key = {'dnskey': dnskey}
+            # keytype is derived by PowerDNS: a key with the SEP flag is a csk
+            # until the zone also has a zsk, then it's a ksk
+            role = cryptokey.get('keytype')
+            if role in ('ksk', 'zsk', 'csk'):
+                key['role'] = role
+            state = self._dnssec_key_state(cryptokey)
+            if state is not None:
+                key['state'] = state
+            keys.append(key)
         return keys
+
+    def _dnssec_key_state(self, cryptokey):
+        active = cryptokey.get('active')
+        # published was added in 4.3, before that every key was published
+        published = cryptokey.get('published', True)
+        if active is True:
+            # active and unpublished signs without the key being in the
+            # DNSKEY RRset, which none of the states describe
+            return 'active' if published is True else None
+        if active is False:
+            # an inactive, published key is either pre-published for a
+            # rollover or left over from one, PowerDNS doesn't record which.
+            # Neither should have its DS published, which is what published
+            # means to core.
+            return 'published' if published is True else 'retired'
+        return None
 
     def _apply_dnssec_operation(self, desired, encoded_name, operation):
         name = desired.decoded_name
@@ -1102,36 +1077,6 @@ class PowerDnsBaseProvider(BaseProvider):
                 e.response.text,
             )
             raise
-
-    def _report_dnssec_keys(self, desired):
-        # best effort, the keys are always available from dnssec_keys, so a
-        # failure here mustn't fail an apply that has already made its changes
-        name = desired.decoded_name
-        try:
-            keys = self.dnssec_keys(desired)
-        except Exception as e:
-            self.log.warning(
-                '_apply: DNSSEC is enabled for %s, but its keys could not be '
-                'read (%s); retrieve them later with dnssec_keys',
-                name,
-                e,
-            )
-            return
-        for key in keys:
-            self.log.info(
-                '_apply:   %s key %d, algorithm %d, active=%s',
-                key['key_type'],
-                key['key_tag'],
-                key['algorithm'],
-                key['active'],
-            )
-            for ds in key['ds']:
-                self.log.info(
-                    '_apply:     DS for %s, add it at the parent once this '
-                    'provider is serving the zone\'s delegation: %s',
-                    name,
-                    ds.to_rdata_text(),
-                )
 
     def _request_notify(self, zoneid):
         self.log.debug('_request_notify: requesting notification: %s', zoneid)
