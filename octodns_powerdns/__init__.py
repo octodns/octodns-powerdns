@@ -870,20 +870,29 @@ class PowerDnsBaseProvider(BaseProvider):
                 raise
             self.log.debug('_apply:   created')
 
-        # DNSSEC operations come after records are written so that a zone
-        # that doesn't exist yet is created first. Plan.meta only exists from
-        # octoDNS 1.11.
+        # Plan.meta only exists from octoDNS 1.11, the minimum is 1.5
         meta = getattr(plan, 'meta', None) or {}
         operations = meta.get('dnssec', {}).get('operations', [])
+
+        # notify for the record changes before the DNSSEC operations, so that
+        # a failed operation doesn't keep them from the secondaries
+        if self.notify and (changes or not operations):
+            self._request_notify(encoded_name)
+
+        # DNSSEC operations come after records are written so that a zone
+        # that doesn't exist yet is created first
         for operation in operations:
             self._apply_dnssec_operation(desired, encoded_name, operation)
 
-        if self.notify:
-            self._request_notify(encoded_name)
-
-        if self.DNSSEC_OPERATION_ENABLE in operations:
-            # best effort, never raises, the apply has already succeeded
-            self._dnssec_log_ds(desired)
+        if operations:
+            # turning signing on or off changes the zone's DNSKEY and RRSIG
+            # records and, with soa_edit_api, bumps its serial, so the
+            # secondaries need to hear about it too
+            if self.notify:
+                self._request_notify(encoded_name)
+            if self.DNSSEC_OPERATION_ENABLE in operations:
+                # best effort, never raises, the apply has already succeeded
+                self._dnssec_log_ds(desired)
 
         self.log.debug('_apply:   complete')
 
@@ -922,15 +931,49 @@ class PowerDnsBaseProvider(BaseProvider):
                 # always capable
                 return True
             prefix = backend.replace(':', '-')
-            value = config.get(f'{prefix}-{setting}', '')
             if setting == 'dnssec':
-                if value == 'yes':
+                # a boolean, off by default. PowerDNS treats any value other
+                # than no or off as on (ArgvMap::mustDo).
+                value = config.get(f'{prefix}-{setting}', 'no')
+                if value not in ('no', 'off'):
                     return True
-            elif value:
+            elif config.get(f'{prefix}-{setting}'):
                 return True
         return False
 
+    def _is_presigned(self, encoded_name):
+        # the zone object doesn't include presigned, at least through 4.9, so
+        # read the metadata. PowerDNS treats a value of 1 as presigned.
+        try:
+            resp = self._get(f'zones/{encoded_name}/metadata/PRESIGNED')
+        except HTTPError as e:
+            if not self._is_zone_not_found(e):
+                raise
+            return False
+        return '1' in resp.json().get('metadata', [])
+
+    def _process_desired_zone(self, desired):
+        desired = super()._process_desired_zone(desired)
+        # octoDNS cores without DNSSEC support have no zone dnssec config
+        dnssec = getattr(desired, 'dnssec', None) or {}
+        if dnssec.get('enabled') is True and self._is_presigned(
+            _encode_zone_name(desired.name)
+        ):
+            # a presigned zone is served with the signatures its primary
+            # provided, PowerDNS can't sign it: enabling fails and disabling
+            # deletes any keys and the presigned flag. enabled: false is left
+            # to core, which plans nothing for a zone that isn't signing.
+            self.supports_warn_or_except(
+                f'{desired.decoded_name} is presigned, PowerDNS can\'t sign it',
+                'ignoring dnssec config',
+            )
+            desired.dnssec = {}
+        return desired
+
     def _dnssec_state(self, zone):
+        # Errors reading the zone or its presigned flag fail the plan, they
+        # decide what's planned. The key counts are only for display, so an
+        # error reading them is logged and they're reported as unknown.
         self.log.debug('_dnssec_state: zone=%s', zone.decoded_name)
         encoded_name = _encode_zone_name(zone.name)
         try:
@@ -941,45 +984,42 @@ class PowerDnsBaseProvider(BaseProvider):
             # a zone that doesn't exist yet isn't signed
             return {'signing': False}
         dnssec = resp.json().get('dnssec') is True
-        # the zone object doesn't include presigned, at least through 4.9, so
-        # read the metadata. PowerDNS treats a value of 1 as presigned.
-        resp = self._get(f'zones/{encoded_name}/metadata/PRESIGNED')
-        presigned = '1' in resp.json().get('metadata', [])
+        presigned = self._is_presigned(encoded_name)
 
         # PowerDNS derives dnssec from the zone having at least one active key
         # (or being presigned), so inactive keys left behind, e.g. from a
         # rollover or a manually deactivated key, don't show up in it. Count
         # them so they're visible in the plan.
-        resp = self._get(f'zones/{encoded_name}/cryptokeys')
-        cryptokeys = resp.json()
-        active = sum(1 for k in cryptokeys if k.get('active'))
-        inactive = len(cryptokeys) - active
+        try:
+            cryptokeys = self._get(f'zones/{encoded_name}/cryptokeys').json()
+            active = sum(1 for k in cryptokeys if k.get('active'))
+            inactive = len(cryptokeys) - active
+        except (HTTPError, ValueError) as e:
+            self.log.warning(
+                '_dnssec_state: unable to read the DNSSEC keys of %s: %s',
+                zone.decoded_name,
+                e,
+            )
+            active = inactive = 'unknown'
 
         state = {
-            'signing': dnssec,
+            # a presigned zone is served with the signatures its primary
+            # provided, PowerDNS isn't signing it
+            'signing': dnssec and not presigned,
             'provider_state': (
                 f'dnssec={str(dnssec).lower()}, '
                 f'presigned={str(presigned).lower()}, '
                 f'active_keys={active}, inactive_keys={inactive}'
             ),
         }
-        if presigned:
-            # a presigned zone is served with the signatures its primary
-            # provided and PowerDNS doesn't sign it. Enabling fails, and
-            # disabling deletes any keys and the presigned flag, so octoDNS
-            # doesn't change its signing.
-            state['signing'] = True
-            state['can_stop_signing'] = False
         self.log.debug('_dnssec_state:   state=%s', state)
         return state
 
     def _dnssec_operations(self, zone, state, enabled):
         # core's default sequence is right for PowerDNS: there's no DS
-        # withdrawal step and signing is all or nothing. A presigned zone
-        # reports signing with can_stop_signing False, which the default
-        # turns into no operations. The override only adds a check that the
-        # server can sign so that a misconfiguration shows up in the plan
-        # rather than half way through an apply.
+        # withdrawal step and signing is all or nothing. The override only
+        # adds a check that the server can sign so that a misconfiguration
+        # shows up in the plan rather than half way through an apply.
         operations = super()._dnssec_operations(zone, state, enabled)
         if (
             self.DNSSEC_OPERATION_ENABLE in operations
@@ -1004,8 +1044,16 @@ class PowerDnsBaseProvider(BaseProvider):
                 raise
             return []
 
+        cryptokeys = resp.json()
+        # a zone without an active key isn't signing, and a presigned one is
+        # signed by its primary, PowerDNS's keys aren't used for either
+        if not any(k.get('active') is True for k in cryptokeys):
+            return []
+        if self._is_presigned(encoded_name):
+            return []
+
         keys = []
-        for cryptokey in resp.json():
+        for cryptokey in cryptokeys:
             dnskey = cryptokey.get('dnskey')
             if not dnskey:
                 # no public key to report
@@ -1041,10 +1089,9 @@ class PowerDnsBaseProvider(BaseProvider):
             return 'active'
         if active is False:
             # an inactive, published key is either pre-published for a
-            # rollover or left over from one, PowerDNS doesn't record which.
-            # Neither should have its DS published, which is what published
-            # means to core.
-            return 'published'
+            # rollover or left over from one, PowerDNS doesn't record which,
+            # and core's contract calls such a key retired
+            return 'retired'
         return None
 
     def _apply_dnssec_operation(self, desired, encoded_name, operation):

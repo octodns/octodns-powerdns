@@ -244,9 +244,9 @@ class TestPowerDnsDnssecIntegration(TestCase):
         self.assertEqual(['enable'], plan.meta['dnssec']['operations'])
         keys = provider.dnssec_keys(lookup)
         # an inactive key that's still published can't be told apart from
-        # one pre-published for a rollover
+        # one pre-published for a rollover, so it's retired
         self.assertEqual(
-            ['active', 'published'], sorted(k['state'] for k in keys)
+            ['active', 'retired'], sorted(k['state'] for k in keys)
         )
         self.assertIn(old['key_tag'], [k['key_tag'] for k in keys])
         self.assertEqual(
@@ -270,21 +270,27 @@ class TestPowerDnsDnssecIntegration(TestCase):
     def test_presigned(self):
         provider = self.provider
         lookup = Zone(ZONE_NAME, [])
-        self._sync(self._desired(False))
+        # signed first, so the presigned zone still holds PowerDNS keys
+        self._sync(self._desired(True))
         # the API refuses to write PRESIGNED metadata, use pdnsutil
         pdnsutil = environ.get('POWERDNS_INTEGRATION_PDNSUTIL')
         if not pdnsutil:
             self.skipTest('POWERDNS_INTEGRATION_PDNSUTIL is not set')
         run(split(pdnsutil) + ['set-presigned', ZONE_NAME], check=True)
 
+        # PowerDNS serves the primary's signatures, it isn't signing
         state = provider._dnssec_state(lookup)
-        self.assertTrue(state['signing'])
-        self.assertFalse(state['can_stop_signing'])
-        self.assertIn('presigned=true', state['provider_state'])
+        self.assertEqual(['provider_state', 'signing'], sorted(state))
+        self.assertFalse(state['signing'])
+        self.assertIn('dnssec=true, presigned=true', state['provider_state'])
+        self.assertEqual([], provider.dnssec_keys(lookup))
 
-        # no signing changes are planned in either direction
-        self.assertIsNone(provider.plan(self._desired(True)))
+        # enabling is refused
         with self.assertRaises(SupportsException):
-            provider.plan(self._desired(False))
+            provider.plan(self._desired(True))
         provider.strict_supports = False
+        self.assertIsNone(provider.plan(self._desired(True)))
+        # disabling has nothing to do, so the keys and presigned flag stay
         self.assertIsNone(provider.plan(self._desired(False)))
+        self.assertTrue(provider._is_presigned(ZONE_NAME))
+        self.assertTrue(provider._get(f'zones/{ZONE_NAME}/cryptokeys').json())

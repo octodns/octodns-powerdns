@@ -153,20 +153,21 @@ With PowerDNS's defaults, that's a single ECDSAP256SHA256 (algorithm 13)
 combined signing key. After enabling, the DS records for the parent are
 logged. Add the DS at the parent once this provider is serving the zone's
 delegation. octoDNS's `dnssec_keys(zone)` method returns the keys and their DS
-records at any time.
+records at any time. It returns no keys for a zone that isn't signing, even if
+PowerDNS still holds inactive keys for it.
 
 PowerDNS's key flags map onto octoDNS's key states:
 
 | PowerDNS `active` | PowerDNS `published` | octoDNS state |
 |---|---|---|
 | true | true | `active` |
-| false | true | `published` |
+| false | true | `retired` |
 | true or false | false | `unpublished` |
 
 PowerDNS doesn't record whether an inactive, published key is waiting to be
-used or left over from a rollover, so both are reported as `published`.
+used or left over from a rollover, so both are reported as `retired`.
 PowerDNS before 4.3 has no `published` flag, and every key was published then.
-The DS records of `published` and `unpublished` keys aren't logged. PowerDNS's
+The DS records of `retired` and `unpublished` keys aren't logged. PowerDNS's
 own DS records are passed along, and octoDNS checks them against the ones it
 computes.
 
@@ -178,14 +179,19 @@ Requirements and behavior:
 
 - The backend that holds the zone has to support DNSSEC. For the generic SQL
   backends, that means setting `gmysql-dnssec=yes` or its equivalent. The
-  provider checks the server's configuration when it plans to enable signing.
+  provider checks the server's configuration when it plans to enable signing,
+  treating any value other than `no` or `off` as on, as PowerDNS does.
 - PowerDNS rectifies a signed zone after each API change when
   `default-api-rectify` is `yes`, which is the default. If you've turned it
   off, you need to rectify the zone yourself after changes.
-- octoDNS doesn't change signing on a presigned zone, whose signatures come
-  from its primary. Enabling is a no-op, and disabling is refused, or skipped
-  with a warning when `strict_supports` is off. In PowerDNS, disabling would
-  delete the zone's keys and its presigned flag.
+- PowerDNS doesn't sign a presigned zone, whose signatures come from its
+  primary, so the provider reports it as not signing. `enabled: true` is
+  refused for it, or ignored with a warning when `strict_supports` is off.
+  `enabled: false` has nothing to do and leaves the zone alone. In PowerDNS,
+  disabling would delete the zone's keys and its presigned flag.
+- With `notify` on, the provider notifies the secondaries after the record
+  changes and again after a signing change, which changes the zone's DNSKEY
+  and RRSIG records and, with `soa_edit_api`, its serial.
 - Plans show the zone's active and inactive key counts. Inactive keys, e.g.
   left over from a rollover, don't count as signing, and enabling adds a new
   key alongside them without removing them.
