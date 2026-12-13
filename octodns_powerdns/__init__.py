@@ -1011,6 +1011,11 @@ class PowerDnsBaseProvider(BaseProvider):
                 # no public key to report
                 continue
             key = {'dnskey': dnskey}
+            # PowerDNS's own DS records, for keys with the SEP flag, core
+            # checks them against the ones it computes from the DNSKEY
+            ds = cryptokey.get('ds')
+            if ds:
+                key['ds'] = ds
             # keytype is derived by PowerDNS: a key with the SEP flag is a csk
             # until the zone also has a zsk, then it's a ksk
             role = cryptokey.get('keytype')
@@ -1026,16 +1031,20 @@ class PowerDnsBaseProvider(BaseProvider):
         active = cryptokey.get('active')
         # published was added in 4.3, before that every key was published
         published = cryptokey.get('published', True)
+        if published is False:
+            # not in the DNSKEY RRset, whether or not it signs, so its DS
+            # mustn't be published
+            return 'unpublished'
+        if published is not True:
+            return None
         if active is True:
-            # active and unpublished signs without the key being in the
-            # DNSKEY RRset, which none of the states describe
-            return 'active' if published is True else None
+            return 'active'
         if active is False:
             # an inactive, published key is either pre-published for a
             # rollover or left over from one, PowerDNS doesn't record which.
             # Neither should have its DS published, which is what published
             # means to core.
-            return 'published' if published is True else 'retired'
+            return 'published'
         return None
 
     def _apply_dnssec_operation(self, desired, encoded_name, operation):

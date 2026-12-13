@@ -161,12 +161,14 @@ PowerDNS's key flags map onto octoDNS's key states:
 |---|---|---|
 | true | true | `active` |
 | false | true | `published` |
-| false | false | `retired` |
-| true | false | unknown |
+| true or false | false | `unpublished` |
 
 PowerDNS doesn't record whether an inactive, published key is waiting to be
-used or left over from a rollover, so both are reported as `published`, and
-their DS records aren't logged.
+used or left over from a rollover, so both are reported as `published`.
+PowerDNS before 4.3 has no `published` flag, and every key was published then.
+The DS records of `published` and `unpublished` keys aren't logged. PowerDNS's
+own DS records are passed along, and octoDNS checks them against the ones it
+computes.
 
 > [!WARNING]
 > Disabling signing deletes all of the zone's keys. Enabling it again

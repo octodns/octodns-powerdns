@@ -1181,6 +1181,9 @@ OTHER_KSK_DNSKEY = '257 3 13 nqQF9BXMyucxPtX2rcGiptc0mMUKtp+7cP9gYP5s24xYVhH5V7/
 
 ZSK_DNSKEY = '256 3 13 nqQF9BXMyucxPtX2rcGiptc0mMUKtp+7cP9gYP5s24xYVhH5V7/FI8WuVYjB+MEf8xXKR/qQnenq7C5XihwvAw=='
 
+# leaves a cryptokey field out of a test fixture
+MISSING = object()
+
 NO_BACKEND_ERROR = (
     "No backend was able to secure 'p.test.', most likely because no "
     "DNSSECcapable backends are loaded, or because the backends have DNSSEC "
@@ -1273,7 +1276,7 @@ class TestPowerDnsProviderDnssec(TestCase):
             'keytype': keytype,
             'type': 'Cryptokey',
         }
-        if published is not None:
+        if published is not MISSING:
             key['published'] = published
         return key
 
@@ -1290,11 +1293,13 @@ class TestPowerDnsProviderDnssec(TestCase):
     def test_dnssec_keys(self):
         provider = self._provider()
         zone = Zone('unit.tests.', [])
-        # only the DNSKEY, role and state, no key tags, DS or other fields
+        # only the DNSKEY, PowerDNS's DS, role and state, no key tags or
+        # other fields
         self.assertEqual(
             [
                 {
                     'dnskey': CRYPTOKEYS_SIGNED[0]['dnskey'],
+                    'ds': CRYPTOKEYS_SIGNED[0]['ds'],
                     'role': 'csk',
                     'state': 'active',
                 }
@@ -1309,14 +1314,16 @@ class TestPowerDnsProviderDnssec(TestCase):
         for active, published, expected in (
             (True, True, 'active'),
             (False, True, 'published'),
-            (False, False, 'retired'),
-            # signing without being in the DNSKEY RRset isn't a state
-            (True, False, None),
+            # not in the DNSKEY RRset, whether or not it signs
+            (False, False, 'unpublished'),
+            (True, False, 'unpublished'),
+            (None, False, 'unpublished'),
             # before 4.3 there's no published and every key was published
-            (True, None, 'active'),
-            (False, None, 'published'),
-            # neither flag makes sense
+            (True, MISSING, 'active'),
+            (False, MISSING, 'published'),
+            # flags that can't be interpreted
             (None, True, None),
+            (True, None, None),
         ):
             cryptokey = self._cryptokey(ksk, 'ksk', active, published)
             if active is None:
@@ -1389,7 +1396,7 @@ class TestPowerDnsProviderDnssec(TestCase):
             )
             keys = provider.dnssec_keys(zone)
         self.assertEqual(
-            [('csk', 'active'), ('ksk', 'retired'), ('zsk', 'active')],
+            [('csk', 'active'), ('ksk', 'unpublished'), ('zsk', 'active')],
             [(k['role'], k['state']) for k in keys],
         )
         self.assertEqual([53774, 62587], [k['key_tag'] for k in keys[:2]])
@@ -1399,6 +1406,23 @@ class TestPowerDnsProviderDnssec(TestCase):
             [ds.to_rdata_text() for ds in keys[0]['ds']],
         )
         self.assertEqual([], keys[2]['ds'])
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not CORE_SUPPORTS_DNSSEC, 'octoDNS core without DNSSEC support')
+    def test_dnssec_keys_core_ds_mismatch(self):
+        # PowerDNS's DS records are passed along for core to check, these
+        # are for probe.test. so they don't match the key in unit.tests.
+        provider = self._provider()
+        zone = Zone('unit.tests.', [])
+        with requests_mock() as mock:
+            self._version(mock)
+            mock.get(
+                f'{self._zone_url()}/cryptokeys',
+                status_code=200,
+                json=CRYPTOKEYS_SIGNED,
+            )
+            with self.assertRaises(ProviderException):
+                provider.dnssec_keys(zone)
 
     def _zone_json(self, **kwargs):
         data = loads(EMPTY_TEXT)
