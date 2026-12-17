@@ -4,12 +4,12 @@
 # ./script/integration, which starts a server and sets it.
 #
 
+from base64 import b64encode
 from os import environ
 from shlex import split
 from subprocess import run
 from unittest import TestCase, skipIf, skipUnless
 
-from dns.dnssec import key_id
 from dns.message import make_query
 from dns.query import udp
 from dns.rdatatype import DNSKEY, RRSIG
@@ -73,12 +73,40 @@ class TestPowerDnsDnssecIntegration(TestCase):
         query = make_query(name, rdtype, want_dnssec=True)
         return udp(query, HOST, port=self.dns_port, timeout=5)
 
-    def _served_key_tags(self):
+    def _served_dnskeys(self):
+        # core's DnskeyValue, imported here as it only exists in cores with
+        # DNSSEC support, and dns.dnssec isn't used, it loads cryptography
+        from octodns.record.dnskey import DnskeyValue
+
         response = self._query(ZONE_NAME, DNSKEY)
         for rrset in response.answer:
             if rrset.rdtype == DNSKEY:
-                return sorted(key_id(rdata) for rdata in rrset)
+                return [
+                    DnskeyValue(
+                        {
+                            'flags': rdata.flags,
+                            'protocol': rdata.protocol,
+                            'algorithm': rdata.algorithm,
+                            'public_key': b64encode(rdata.key).decode(),
+                        }
+                    )
+                    for rdata in rrset
+                ]
         return []
+
+    def _served_key_tags(self):
+        return sorted(v.key_tag for v in self._served_dnskeys())
+
+    def assertServedMatchesReported(self, keys):
+        # what octodns-dnssec --verify checks: every key that isn't
+        # unpublished is served, and every served key is reported
+        served = {v.to_rdata_text() for v in self._served_dnskeys()}
+        reported = {
+            k['dnskey'].to_rdata_text()
+            for k in keys
+            if k['state'] != 'unpublished'
+        }
+        self.assertEqual(served, reported)
 
     def _signed_answer(self, name):
         response = self._query(name, 'A')
@@ -167,6 +195,7 @@ class TestPowerDnsDnssecIntegration(TestCase):
         self.assertEqual(
             sorted(k['key_tag'] for k in keys), self._served_key_tags()
         )
+        self.assertServedMatchesReported(keys)
 
         # a signing only change, disabling, has no record changes
         disable = self._desired(False)
@@ -253,6 +282,22 @@ class TestPowerDnsDnssecIntegration(TestCase):
             'dnssec=true, presigned=false, active_keys=1, inactive_keys=1',
             provider._dnssec_state(lookup)['provider_state'],
         )
+        # the retired key is still served
+        self.assertServedMatchesReported(keys)
+
+        # once it's unpublished it isn't served
+        provider._put(
+            f'zones/{ZONE_NAME}/cryptokeys/{self._key_id(old)}',
+            data={'active': False, 'published': False},
+        )
+        keys = provider.dnssec_keys(lookup)
+        self.assertEqual(
+            ['active', 'unpublished'], sorted(k['state'] for k in keys)
+        )
+        # the packet cache would serve the old DNSKEY set for a while
+        provider._put(f'cache/flush?domain={ZONE_NAME}')
+        self.assertNotIn(old['key_tag'], self._served_key_tags())
+        self.assertServedMatchesReported(keys)
 
     def _powerdns_ds(self):
         resp = self.provider._get(f'zones/{ZONE_NAME}/cryptokeys')

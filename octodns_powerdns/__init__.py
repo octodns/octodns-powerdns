@@ -76,8 +76,9 @@ class PowerDnsBaseProvider(BaseProvider):
     SUPPORTS_ROOT_NS = True
     SUPPORTS_MULTIVALUE_PTR = True
     SUPPORTS_DNSSEC = True
-    # Operation names from core's BaseProvider.DNSSEC_OP_*, spelled out so
-    # that applying a plan doesn't depend on a core version that has them
+    # Operation names, the values of core's DnssecOperation, spelled out so
+    # that applying a plan doesn't depend on a core version that has it.
+    # DnssecOperation is a str enum, so its members compare equal to these.
     DNSSEC_OPERATION_ENABLE = 'enable'
     DNSSEC_OPERATION_STOP_SIGNING = 'stop_signing'
     SUPPORTS = set(
