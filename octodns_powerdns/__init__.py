@@ -46,6 +46,19 @@ def _encode_zone_name(name):
     return quote_plus(name).replace('%', '=')
 
 
+# Launch backends that can hold DNSSEC keys and the setting that has to be set
+# for them to do so. A backend that isn't listed here is assumed to be capable,
+# so the check can only refuse configurations it understands.
+_DNSSEC_BACKEND_SETTINGS = {
+    'bind': 'dnssec-db',
+    'geoip': 'dnssec-keydir',
+    'gmysql': 'dnssec',
+    'godbc': 'dnssec',
+    'gpgsql': 'dnssec',
+    'gsqlite3': 'dnssec',
+}
+
+
 def _escape_unescaped_semicolons(value):
     pieces = value.split(';')
     if len(pieces) == 1:
@@ -62,6 +75,12 @@ class PowerDnsBaseProvider(BaseProvider):
     SUPPORTS_POOL_VALUE_STATUS = False
     SUPPORTS_ROOT_NS = True
     SUPPORTS_MULTIVALUE_PTR = True
+    SUPPORTS_DNSSEC = True
+    # Operation names, the values of core's DnssecOperation, spelled out so
+    # that applying a plan doesn't depend on a core version that has it.
+    # DnssecOperation is a str enum, so its members compare equal to these.
+    DNSSEC_OPERATION_ENABLE = 'enable'
+    DNSSEC_OPERATION_STOP_SIGNING = 'stop_signing'
     SUPPORTS = set(
         (
             'A',
@@ -137,6 +156,7 @@ class PowerDnsBaseProvider(BaseProvider):
 
         self._powerdns_version = None
         self._supports_dynamic = enable_dynamic
+        self._dnssec_capable = None
 
         sess = Session()
         sess.headers.update(
@@ -773,6 +793,15 @@ class PowerDnsBaseProvider(BaseProvider):
         except Exception:
             return ''
 
+    def _is_zone_not_found(self, http_error):
+        # >=4.2 returns 404 for an unknown zone, older versions 422
+        status_code = http_error.response.status_code
+        if self.check_status_not_found:
+            return status_code == 404
+        return status_code == 422 and self._get_error(http_error).startswith(
+            'Could not find domain '
+        )
+
     def _apply(self, plan):
         desired = plan.desired
         changes = plan.changes
@@ -842,10 +871,271 @@ class PowerDnsBaseProvider(BaseProvider):
                 raise
             self.log.debug('_apply:   created')
 
-        if self.notify:
+        # dnssec_meta is None unless the desired zone configures
+        # dnssec.enabled and core planned operations for it. It doesn't exist
+        # in octoDNS releases without DNSSEC support, which never plan any.
+        dnssec_meta = getattr(plan, 'dnssec_meta', None)
+        operations = dnssec_meta['dnssec']['operations'] if dnssec_meta else []
+
+        # notify for the record changes before the DNSSEC operations, so that
+        # a failed operation doesn't keep them from the secondaries
+        if self.notify and (changes or not operations):
             self._request_notify(encoded_name)
 
+        # DNSSEC operations come after records are written so that a zone
+        # that doesn't exist yet is created first
+        for operation in operations:
+            self._apply_dnssec_operation(desired, encoded_name, operation)
+
+        if operations:
+            # turning signing on or off changes the zone's DNSKEY and RRSIG
+            # records and, with soa_edit_api, bumps its serial, so the
+            # secondaries need to hear about it too
+            if self.notify:
+                self._request_notify(encoded_name)
+            if self.DNSSEC_OPERATION_ENABLE in operations:
+                # best effort, never raises, the apply has already succeeded
+                self._dnssec_log_ds(desired)
+
         self.log.debug('_apply:   complete')
+
+    def _server_config(self):
+        resp = self._get('config')
+        return {item['name']: item['value'] for item in resp.json()}
+
+    @property
+    def dnssec_capable(self):
+        '''
+        Whether the server's configuration has a backend that can store DNSSEC
+        keys. True when it can't tell, so this only catches the common case of
+        a generic SQL backend without `<backend>-dnssec=yes`.
+        '''
+        if self._dnssec_capable is None:
+            self._dnssec_capable = self._probe_dnssec_capable()
+        return self._dnssec_capable
+
+    def _probe_dnssec_capable(self):
+        try:
+            config = self._server_config()
+        except (HTTPError, TypeError, KeyError, ValueError) as e:
+            self.log.warning(
+                'dnssec_capable: probe failed (%s), assuming capable', e
+            )
+            return True
+        for backend in config.get('launch', '').split(','):
+            backend = backend.strip()
+            if not backend:
+                continue
+            # a named instance, gmysql:other, uses gmysql-other-* settings
+            kind = backend.split(':', 1)[0]
+            setting = _DNSSEC_BACKEND_SETTINGS.get(kind)
+            if setting is None:
+                # not one we know how to check, lmdb for example, which is
+                # always capable
+                return True
+            prefix = backend.replace(':', '-')
+            if setting == 'dnssec':
+                # a boolean, off by default. PowerDNS treats any value other
+                # than no or off as on (ArgvMap::mustDo).
+                value = config.get(f'{prefix}-{setting}', 'no')
+                if value not in ('no', 'off'):
+                    return True
+            elif config.get(f'{prefix}-{setting}'):
+                return True
+        return False
+
+    def _is_presigned(self, encoded_name):
+        # the zone object doesn't include presigned, at least through 4.9, so
+        # read the metadata. PowerDNS treats a value of 1 as presigned.
+        try:
+            resp = self._get(f'zones/{encoded_name}/metadata/PRESIGNED')
+        except HTTPError as e:
+            if not self._is_zone_not_found(e):
+                raise
+            return False
+        return '1' in resp.json().get('metadata', [])
+
+    def _process_desired_zone(self, desired):
+        desired = super()._process_desired_zone(desired)
+        # octoDNS cores without DNSSEC support have no zone dnssec config
+        dnssec = getattr(desired, 'dnssec', None) or {}
+        if dnssec.get('enabled') is True and self._is_presigned(
+            _encode_zone_name(desired.name)
+        ):
+            # a presigned zone is served with the signatures its primary
+            # provided, PowerDNS can't sign it: enabling fails and disabling
+            # deletes any keys and the presigned flag. enabled: false is left
+            # to core, which plans nothing for a zone that isn't signing.
+            self.supports_warn_or_except(
+                f'{desired.decoded_name} is presigned, PowerDNS can\'t sign it',
+                'ignoring dnssec config',
+            )
+            desired.dnssec = {}
+        return desired
+
+    def _dnssec_state(self, zone):
+        # Errors reading the zone or its presigned flag fail the plan, they
+        # decide what's planned. The key counts are only for display, so an
+        # error reading them is logged and they're reported as unknown.
+        self.log.debug('_dnssec_state: zone=%s', zone.decoded_name)
+        encoded_name = _encode_zone_name(zone.name)
+        try:
+            resp = self._get(f'zones/{encoded_name}')
+        except HTTPError as e:
+            if not self._is_zone_not_found(e):
+                raise
+            # a zone that doesn't exist yet isn't signed
+            return {'signing': False}
+        dnssec = resp.json().get('dnssec') is True
+        presigned = self._is_presigned(encoded_name)
+
+        # PowerDNS derives dnssec from the zone having at least one active key
+        # (or being presigned), so inactive keys left behind, e.g. from a
+        # rollover or a manually deactivated key, don't show up in it. Count
+        # them so they're visible in the plan.
+        try:
+            cryptokeys = self._get(f'zones/{encoded_name}/cryptokeys').json()
+            active = sum(1 for k in cryptokeys if k.get('active'))
+            inactive = len(cryptokeys) - active
+        except (HTTPError, ValueError) as e:
+            self.log.warning(
+                '_dnssec_state: unable to read the DNSSEC keys of %s: %s',
+                zone.decoded_name,
+                e,
+            )
+            active = inactive = 'unknown'
+
+        state = {
+            # a presigned zone is served with the signatures its primary
+            # provided, PowerDNS isn't signing it
+            'signing': dnssec and not presigned,
+            'provider_state': (
+                f'dnssec={str(dnssec).lower()}, '
+                f'presigned={str(presigned).lower()}, '
+                f'active_keys={active}, inactive_keys={inactive}'
+            ),
+        }
+        self.log.debug('_dnssec_state:   state=%s', state)
+        return state
+
+    def _dnssec_operations(self, zone, state, enabled):
+        # core's default sequence is right for PowerDNS: there's no DS
+        # withdrawal step and signing is all or nothing. The override only
+        # adds a check that the server can sign so that a misconfiguration
+        # shows up in the plan rather than half way through an apply.
+        operations = super()._dnssec_operations(zone, state, enabled)
+        if (
+            self.DNSSEC_OPERATION_ENABLE in operations
+            and not self.dnssec_capable
+        ):
+            raise ProviderException(
+                f'{zone.decoded_name}: unable to enable DNSSEC, the '
+                f'PowerDNS server at {self.host} has no DNSSEC-capable '
+                'backend configured, e.g. gmysql-dnssec=yes'
+            )
+        return operations
+
+    def _dnssec_keys(self, zone):
+        # The cryptokeys list endpoint never includes private key material.
+        # A zone that doesn't exist yet has no keys.
+        self.log.debug('_dnssec_keys: zone=%s', zone.decoded_name)
+        encoded_name = _encode_zone_name(zone.name)
+        try:
+            resp = self._get(f'zones/{encoded_name}/cryptokeys')
+        except HTTPError as e:
+            if not self._is_zone_not_found(e):
+                raise
+            return []
+
+        cryptokeys = resp.json()
+        # a zone without an active key isn't signing, and a presigned one is
+        # signed by its primary, PowerDNS's keys aren't used for either
+        if not any(k.get('active') is True for k in cryptokeys):
+            return []
+        if self._is_presigned(encoded_name):
+            return []
+
+        keys = []
+        for cryptokey in cryptokeys:
+            dnskey = cryptokey.get('dnskey')
+            if not dnskey:
+                # no public key to report
+                continue
+            key = {'dnskey': dnskey}
+            # PowerDNS's own DS records, for keys with the SEP flag, core
+            # checks them against the ones it computes from the DNSKEY
+            ds = cryptokey.get('ds')
+            if ds:
+                key['ds'] = ds
+            # keytype is derived by PowerDNS: a key with the SEP flag is a csk
+            # until the zone also has a zsk, then it's a ksk
+            role = cryptokey.get('keytype')
+            if role in ('ksk', 'zsk', 'csk'):
+                key['role'] = role
+            state = self._dnssec_key_state(cryptokey)
+            if state is not None:
+                key['state'] = state
+            keys.append(key)
+        return keys
+
+    def _dnssec_key_state(self, cryptokey):
+        active = cryptokey.get('active')
+        # published was added in 4.3, before that every key was published
+        published = cryptokey.get('published', True)
+        if published is False:
+            # not in the DNSKEY RRset, whether or not it signs, so its DS
+            # mustn't be published
+            return 'unpublished'
+        if published is not True:
+            return None
+        if active is True:
+            return 'active'
+        if active is False:
+            # an inactive, published key is either pre-published for a
+            # rollover or left over from one, PowerDNS doesn't record which,
+            # and core's contract calls such a key retired
+            return 'retired'
+        return None
+
+    def _apply_dnssec_operation(self, desired, encoded_name, operation):
+        name = desired.decoded_name
+        if operation == self.DNSSEC_OPERATION_ENABLE:
+            self.log.info('_apply: enabling DNSSEC for %s', name)
+            enabled = True
+        elif operation == self.DNSSEC_OPERATION_STOP_SIGNING:
+            self.log.warning(
+                '_apply: disabling DNSSEC for %s, PowerDNS deletes all of '
+                'its keys; enabling it again generates new keys and needs a '
+                'new DS at the parent',
+                name,
+            )
+            enabled = False
+        else:
+            # withdraw_ds isn't planned, SUPPORTS_DNSSEC_DS_WITHDRAWAL is
+            # False
+            raise ProviderException(
+                f'{name}: unsupported DNSSEC operation {operation}'
+            )
+
+        try:
+            self._put(f'zones/{encoded_name}', data={'dnssec': enabled})
+        except HTTPError as e:
+            error = self._get_error(e)
+            if (
+                e.response.status_code == 422
+                and 'No backend was able to secure' in error
+            ):
+                raise ProviderException(
+                    f'{name}: unable to enable DNSSEC, the PowerDNS server '
+                    f'at {self.host} has no DNSSEC-capable backend '
+                    f'configured, e.g. gmysql-dnssec=yes: {error}'
+                ) from e
+            self.log.error(
+                '_apply:   status=%d, text=%s',
+                e.response.status_code,
+                e.response.text,
+            )
+            raise
 
     def _request_notify(self, zoneid):
         self.log.debug('_request_notify: requesting notification: %s', zoneid)

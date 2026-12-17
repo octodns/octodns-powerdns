@@ -47,6 +47,8 @@ gmysql-port=${DB_PORT}
 gmysql-user=${DB_USER}
 gmysql-password=${DB_PASS}
 gmysql-dbname=${DB_NAME}
+# required for the backend to store DNSSEC keys, defaults to no
+gmysql-dnssec=yes
 
 api=yes
 api-key=${API_KEY}

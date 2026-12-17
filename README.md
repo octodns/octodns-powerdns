@@ -130,8 +130,85 @@ If the probe can't run (for example, the API key lacks access to `config`),
 set `enable_dynamic: true` on the provider to force dynamic support on. Set
 `enable_dynamic: false` to force it off regardless of server configuration.
 
+#### DNSSEC
+
+The provider can turn DNSSEC signing on and off with octoDNS's zone-level
+`dnssec` configuration. This depends on DNSSEC support in octoDNS core that
+hasn't been released yet.
+
+```yaml
+zones:
+  example.com.:
+    sources:
+      - config
+    targets:
+      - powerdns
+    dnssec:
+      enabled: true
+```
+
+Enabling sets the zone's `dnssec` flag through the API. PowerDNS generates the
+keys using its `default-ksk-algorithm` and `default-zsk-algorithm` settings.
+With PowerDNS's defaults, that's a single ECDSAP256SHA256 (algorithm 13)
+combined signing key. After enabling, the DS records for the parent are
+logged. Add the DS at the parent once this provider is serving the zone's
+delegation. octoDNS's `dnssec_keys(zone)` method returns the keys and their DS
+records at any time. It returns no keys for a zone that isn't signing, even if
+PowerDNS still holds inactive keys for it.
+
+PowerDNS's key flags map onto octoDNS's key states:
+
+| PowerDNS `active` | PowerDNS `published` | octoDNS state |
+|---|---|---|
+| true | true | `active` |
+| false | true | `retired` |
+| true or false | false | `unpublished` |
+
+PowerDNS doesn't record whether an inactive, published key is waiting to be
+used or left over from a rollover, so both are reported as `retired`.
+PowerDNS before 4.3 has no `published` flag, and every key was published then.
+The DS records of `retired` and `unpublished` keys aren't logged. PowerDNS's
+own DS records are passed along, and octoDNS checks them against the ones it
+computes.
+
+> [!WARNING]
+> Disabling signing deletes all of the zone's keys. Enabling it again
+> generates new keys, so the DS records at the parent have to be replaced.
+
+Requirements and behavior:
+
+- The backend that holds the zone has to support DNSSEC. For the generic SQL
+  backends, that means setting `gmysql-dnssec=yes` or its equivalent. The
+  provider checks the server's configuration when it plans to enable signing,
+  treating any value other than `no` or `off` as on, as PowerDNS does.
+- PowerDNS rectifies a signed zone after each API change when
+  `default-api-rectify` is `yes`, which is the default. If you've turned it
+  off, you need to rectify the zone yourself after changes.
+- PowerDNS doesn't sign a presigned zone, whose signatures come from its
+  primary, so the provider reports it as not signing. `enabled: true` is
+  refused for it, or ignored with a warning when `strict_supports` is off.
+  `enabled: false` has nothing to do and leaves the zone alone. In PowerDNS,
+  disabling would delete the zone's keys and its presigned flag.
+- With `notify` on, the provider notifies the secondaries after the record
+  changes and again after a signing change, which changes the zone's DNSKEY
+  and RRSIG records and, with `soa_edit_api`, its serial.
+- Plans show the zone's active and inactive key counts. Inactive keys, e.g.
+  left over from a rollover, don't count as signing, and enabling adds a new
+  key alongside them without removing them.
+- NSEC3 and key algorithms aren't managed by octoDNS. Use PowerDNS's settings
+  or API for them.
+
 ### Development
 
 See the [/script/](/script/) directory for some tools to help with the development process. They generally follow the [Script to rule them all](https://github.com/github/scripts-to-rule-them-all) pattern. Most useful is `./script/bootstrap` which will create a venv and install both the runtime and development related requirements. It will also hook up a pre-commit hook that covers most of what's run by CI.
 
 There is a [docker-compose.yml](/docker-compose.yml) file included in the repo that will set up a PowerDNS server with the API enabled for use in development. The api-key for it is `its@secret`.
+
+#### Integration tests
+
+`./script/integration` builds the development PowerDNS image, starts it and a
+MariaDB server in containers, and runs the tests in
+[tests/integration/](/tests/integration/) against them. It uses `docker` if it
+can reach the Docker daemon and `podman` otherwise; set `CONTAINER_RUNTIME` to
+choose. The containers are removed when the tests finish. `./script/test` and
+`./script/coverage` skip these tests.
