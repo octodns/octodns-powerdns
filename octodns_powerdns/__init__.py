@@ -871,9 +871,11 @@ class PowerDnsBaseProvider(BaseProvider):
                 raise
             self.log.debug('_apply:   created')
 
-        # Plan.meta only exists from octoDNS 1.11, the minimum is 1.5
-        meta = getattr(plan, 'meta', None) or {}
-        operations = meta.get('dnssec', {}).get('operations', [])
+        # dnssec_meta is None unless the desired zone configures
+        # dnssec.enabled and core planned operations for it. It doesn't exist
+        # in octoDNS releases without DNSSEC support, which never plan any.
+        dnssec_meta = getattr(plan, 'dnssec_meta', None)
+        operations = dnssec_meta['dnssec']['operations'] if dnssec_meta else []
 
         # notify for the record changes before the DNSSEC operations, so that
         # a failed operation doesn't keep them from the secondaries

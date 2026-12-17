@@ -14,6 +14,7 @@ from requests_mock import mock as requests_mock
 
 from octodns.provider import ProviderException, SupportsException
 from octodns.provider.base import BaseProvider
+from octodns.provider.plan import Plan
 from octodns.provider.yaml import YamlProvider
 from octodns.record import Record, ValidationError
 from octodns.zone import Zone
@@ -1158,6 +1159,33 @@ SERVER_URL = 'http://non.existent:8081/api/v1/servers/localhost'
 # octoDNS core's DNSSEC support, unreleased at the time of writing
 CORE_SUPPORTS_DNSSEC = hasattr(BaseProvider, '_dnssec_state')
 
+# TODO(dnssec): remove this stand-in once octodns core with DNSSEC support is released
+if hasattr(Plan, 'dnssec_meta'):
+    DnssecPlan = Plan
+else:
+
+    class DnssecPlan(Plan):
+        # stands in for core's Plan.dnssec_meta so that the apply tests run
+        # against octoDNS releases without it
+        @property
+        def dnssec_meta(self):
+            config = getattr(self.desired, 'dnssec', {})
+            if not isinstance(config.get('enabled'), bool):
+                return None
+            dnssec = (self.meta or {}).get('dnssec')
+            if dnssec and dnssec.get('operations'):
+                return {'dnssec': dnssec}
+            return None
+
+
+def _dnssec_zone(name, enabled):
+    # set after creation, octoDNS releases without DNSSEC support don't take
+    # a dnssec argument
+    zone = Zone(name, [])
+    zone.dnssec = {'enabled': enabled}
+    return zone
+
+
 CRYPTOKEYS_SIGNED = [
     {
         'active': True,
@@ -1897,18 +1925,19 @@ class TestPowerDnsProviderDnssec(TestCase):
         self.assertFalse(capable())
 
     def _apply_plan(self, provider, operations, desired=None):
-        from octodns.provider.plan import Plan
-
+        # dnssec_meta needs the desired zone to configure dnssec.enabled
+        enabled = 'stop_signing' not in operations
         zone = desired or Zone('unit.tests.', [])
-        return Plan(
+        zone.dnssec = {'enabled': enabled}
+        return DnssecPlan(
             existing=zone,
             desired=zone,
             changes=[],
             exists=True,
             meta={
                 'dnssec': {
-                    'state': {'signing': False},
-                    'enabled': True,
+                    'state': {'signing': not enabled},
+                    'enabled': enabled,
                     'operations': operations,
                 }
             },
@@ -2015,16 +2044,15 @@ class TestPowerDnsProviderDnssec(TestCase):
         self.assertTrue(any('DS records not logged' in o for o in logs.output))
 
     def test_apply_notify_order(self):
-        from octodns.provider.plan import Plan
         from octodns.record import Create
 
         provider = self._provider(notify=True)
-        zone = Zone('unit.tests.', [])
+        zone = _dnssec_zone('unit.tests.', False)
         record = Record.new(
             zone, 'www', {'type': 'A', 'ttl': 60, 'value': '192.0.2.1'}
         )
         zone.add_record(record)
-        plan = Plan(
+        plan = DnssecPlan(
             existing=Zone('unit.tests.', []),
             desired=zone,
             changes=[Create(record)],
@@ -2091,8 +2119,6 @@ class TestPowerDnsProviderDnssec(TestCase):
     def test_apply_without_dnssec_meta(self):
         from types import SimpleNamespace
 
-        from octodns.provider.plan import Plan
-
         provider = self._provider()
         zone = Zone('unit.tests.', [])
         url = self._zone_url()
@@ -2100,11 +2126,28 @@ class TestPowerDnsProviderDnssec(TestCase):
             SimpleNamespace(desired=zone, changes=[], exists=True),
             SimpleNamespace(desired=zone, changes=[], exists=True, meta=None),
         ]
-        for meta in ({}, {'other': True}):
+        # operations in meta are ignored when the desired zone has no DNSSEC
+        # config, or there are none
+        operations = {
+            'dnssec': {
+                'state': {'signing': False},
+                'enabled': True,
+                'operations': ['enable'],
+            }
+        }
+        for meta, desired in (
+            ({}, zone),
+            ({'other': True}, zone),
+            (operations, zone),
+            (
+                {'dnssec': dict(operations['dnssec'], operations=[])},
+                _dnssec_zone('unit.tests.', True),
+            ),
+        ):
             plans.append(
-                Plan(
+                DnssecPlan(
                     existing=zone,
-                    desired=zone,
+                    desired=desired,
                     changes=[],
                     exists=True,
                     meta=meta,
