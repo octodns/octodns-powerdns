@@ -7,4 +7,4 @@ source "${SCRIPT_PATH}/common.sh"
 
 export POWERDNS_API_KEY=
 
-pytest --disable-network "$@"
+pytest --disable-socket "$@"
