@@ -887,15 +887,12 @@ class PowerDnsBaseProvider(BaseProvider):
         for operation in operations:
             self._apply_dnssec_operation(desired, encoded_name, operation)
 
-        if operations:
+        if operations and self.notify:
             # turning signing on or off changes the zone's DNSKEY and RRSIG
             # records and, with soa_edit_api, bumps its serial, so the
-            # secondaries need to hear about it too
-            if self.notify:
-                self._request_notify(encoded_name)
-            if self.DNSSEC_OPERATION_ENABLE in operations:
-                # best effort, never raises, the apply has already succeeded
-                self._dnssec_log_ds(desired)
+            # secondaries need to hear about it too. Core logs where to get
+            # the DS records after an enable, see BaseProvider.apply.
+            self._request_notify(encoded_name)
 
         self.log.debug('_apply:   complete')
 

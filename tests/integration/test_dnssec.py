@@ -98,8 +98,8 @@ class TestPowerDnsDnssecIntegration(TestCase):
         return sorted(v.key_tag for v in self._served_dnskeys())
 
     def assertServedMatchesReported(self, keys):
-        # what octodns-dnssec --verify checks: every key that isn't
-        # unpublished is served, and every served key is reported
+        # every key that isn't unpublished is served, and every served key
+        # is reported
         served = {v.to_rdata_text() for v in self._served_dnskeys()}
         reported = {
             k['dnskey'].to_rdata_text()

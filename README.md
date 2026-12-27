@@ -150,11 +150,12 @@ zones:
 Enabling sets the zone's `dnssec` flag through the API. PowerDNS generates the
 keys using its `default-ksk-algorithm` and `default-zsk-algorithm` settings.
 With PowerDNS's defaults, that's a single ECDSAP256SHA256 (algorithm 13)
-combined signing key. After enabling, the DS records for the parent are
-logged. Add the DS at the parent once this provider is serving the zone's
-delegation. octoDNS's `dnssec_keys(zone)` method returns the keys and their DS
-records at any time. It returns no keys for a zone that isn't signing, even if
-PowerDNS still holds inactive keys for it.
+combined signing key. After enabling, octoDNS logs a pointer to
+`octodns-dnssec --output-format records`, which prints the DS records for the
+parent. Add the DS at the parent once this provider is serving the zone's
+delegation. `octodns-dnssec`, or octoDNS's `dnssec_keys(zone)` method, reports
+the keys and their DS records at any time. No keys are reported for a zone
+that isn't signing, even if PowerDNS still holds inactive keys for it.
 
 PowerDNS's key flags map onto octoDNS's key states:
 
@@ -167,9 +168,9 @@ PowerDNS's key flags map onto octoDNS's key states:
 PowerDNS doesn't record whether an inactive, published key is waiting to be
 used or left over from a rollover, so both are reported as `retired`.
 PowerDNS before 4.3 has no `published` flag, and every key was published then.
-The DS records of `retired` and `unpublished` keys aren't logged. PowerDNS's
-own DS records are passed along, and octoDNS checks them against the ones it
-computes.
+`octodns-dnssec` marks the DS records of `retired` and `unpublished` keys as
+not to be published. PowerDNS's own DS records are passed along, and octoDNS
+checks them against the ones it computes.
 
 > [!WARNING]
 > Disabling signing deletes all of the zone's keys. Enabling it again

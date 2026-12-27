@@ -1960,22 +1960,14 @@ class TestPowerDnsProviderDnssec(TestCase):
             mock.patch(url, status_code=204)
             mock.put(url, status_code=204)
             mock.put(f'{url}/notify', status_code=200)
-            # core's _dnssec_log_ds, created so this runs on cores without it
-            with patch.object(
-                provider, '_dnssec_log_ds', create=True
-            ) as log_ds:
-                log_ds.side_effect = lambda zone: self.assertEqual(
-                    3, len(self._api_history(mock))
-                )
-                provider._apply(plan)
+            provider._apply(plan)
             history = self._api_history(mock)
             put = [r for r in mock.request_history if r.method == 'PUT'][0]
-        # records, then signing, then notify, then the DS are logged
+        # records, then signing, then notify
         self.assertEqual(
             [('PATCH', path), ('PUT', path), ('PUT', f'{path}/notify')], history
         )
         self.assertEqual({'dnssec': True}, loads(put.body))
-        log_ds.assert_called_once_with(plan.desired)
 
     def test_apply_enable_creates_zone_first(self):
         provider = self._provider()
@@ -1986,8 +1978,7 @@ class TestPowerDnsProviderDnssec(TestCase):
             mock.patch(url, status_code=404, text='Not Found')
             mock.post(f'{SERVER_URL}/zones', status_code=201, json={})
             mock.put(url, status_code=204)
-            with patch.object(provider, '_dnssec_log_ds', create=True):
-                provider._apply(plan)
+            provider._apply(plan)
             order = [
                 r.method
                 for r in mock.request_history
@@ -1997,30 +1988,7 @@ class TestPowerDnsProviderDnssec(TestCase):
 
     # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
     @skipIf(not CORE_SUPPORTS_DNSSEC, 'octoDNS core without DNSSEC support')
-    def test_apply_enable_logs_ds(self):
-        provider = self._provider()
-        # CRYPTOKEYS_SIGNED's DS records came from PowerDNS for probe.test.
-        zone = Zone('probe.test.', [])
-        plan = self._apply_plan(provider, ['enable'], desired=zone)
-        url = self._zone_url(zone.name)
-        with requests_mock() as mock:
-            self._version(mock)
-            mock.patch(url, status_code=204)
-            mock.put(url, status_code=204)
-            # core reads the state before logging the DS
-            self._mock_state(
-                mock, zone.name, keys=CRYPTOKEYS_SIGNED, dnssec=True
-            )
-            with self.assertLogs(provider.log, 'INFO') as logs:
-                provider._apply(plan)
-        output = '\n'.join(logs.output)
-        # PowerDNS's SHA-256 DS, computed by core
-        self.assertIn(CRYPTOKEYS_SIGNED[0]['ds'][1], output)
-        self.assertNotIn(CRYPTOKEYS_SIGNED[0]['ds'][0], output)
-
-    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
-    @skipIf(not CORE_SUPPORTS_DNSSEC, 'octoDNS core without DNSSEC support')
-    def test_apply_enable_key_report_failure(self):
+    def test_apply_enable_leaves_ds_to_core(self):
         provider = self._provider(notify=True)
         plan = self._apply_plan(provider, ['enable'])
         url = self._zone_url()
@@ -2029,19 +1997,20 @@ class TestPowerDnsProviderDnssec(TestCase):
             mock.patch(url, status_code=204)
             mock.put(url, status_code=204)
             mock.put(f'{url}/notify', status_code=200)
-            mock.get(f'{url}/cryptokeys', status_code=500, text='boom')
-            with self.assertLogs(provider.log, 'WARNING') as logs:
-                provider._apply(plan)
+            with self.assertLogs(provider.log, 'INFO') as logs:
+                provider.apply(plan)
             methods = [
-                (r.method, r.path.endswith('/notify'))
-                for r in mock.request_history
-                if '/zones' in r.path
+                r.method for r in mock.request_history if '/zones' in r.path
             ]
-        self.assertEqual(
-            [('PATCH', False), ('PUT', False), ('PUT', True), ('GET', False)],
-            methods,
+        # no key reads, the provider doesn't log DS records itself
+        self.assertEqual(['PATCH', 'PUT', 'PUT'], methods)
+        # core points at octodns-dnssec for them instead
+        self.assertTrue(
+            any(
+                'octodns-dnssec --output-format records' in o
+                for o in logs.output
+            )
         )
-        self.assertTrue(any('DS records not logged' in o for o in logs.output))
 
     def test_apply_notify_order(self):
         from octodns.record import Create
