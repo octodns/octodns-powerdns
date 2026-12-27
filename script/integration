@@ -1,0 +1,82 @@
+#!/bin/bash
+#
+# Run the integration tests in tests/integration against a throwaway PowerDNS
+# server built from docker/Dockerfile.
+#
+# Starts a MariaDB container and a PowerDNS container on a private network,
+# runs pytest against the PowerDNS API, and removes the containers and network
+# when it's done, whether or not the tests pass. Extra arguments are passed to
+# pytest.
+#
+# Environment:
+#   CONTAINER_RUNTIME  docker or podman, defaults to docker if it can reach its
+#                      daemon, otherwise podman
+#   INTEGRATION_API_PORT  host port for the PowerDNS API, default 18081
+#   INTEGRATION_DNS_PORT  host port for DNS, default 18053
+
+# Get current script path
+SCRIPT_PATH="$(dirname -- "$(readlink -f -- "${0}")")"
+# Activate OctoDNS Python venv
+source "${SCRIPT_PATH}/common.sh"
+
+if [ -z "${CONTAINER_RUNTIME}" ]; then
+    if docker info >/dev/null 2>&1; then
+        CONTAINER_RUNTIME=docker
+    else
+        CONTAINER_RUNTIME=podman
+    fi
+fi
+RT="${CONTAINER_RUNTIME}"
+
+API_PORT="${INTEGRATION_API_PORT:-18081}"
+DNS_PORT="${INTEGRATION_DNS_PORT:-18053}"
+API_KEY="its@secret"
+IMAGE="octodns-powerdns-dev"
+PREFIX="octodns-powerdns-integration-$$"
+NETWORK="${PREFIX}"
+DB="${PREFIX}-db"
+PDNS="${PREFIX}-pdns"
+
+cleanup() {
+    "${RT}" rm --force "${PDNS}" "${DB}" >/dev/null 2>&1 || true
+    "${RT}" network rm "${NETWORK}" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+echo "## building ${IMAGE} with ${RT}"
+"${RT}" build --quiet --tag "${IMAGE}" --file docker/Dockerfile . >/dev/null
+
+echo "## starting containers"
+"${RT}" network create "${NETWORK}" >/dev/null
+"${RT}" run --detach --name "${DB}" --network "${NETWORK}" \
+    --network-alias db \
+    --env MYSQL_ROOT_PASSWORD=l3tmein \
+    docker.io/library/mariadb:10 >/dev/null
+"${RT}" run --detach --name "${PDNS}" --network "${NETWORK}" \
+    --publish "127.0.0.1:${API_PORT}:8081" \
+    --publish "127.0.0.1:${DNS_PORT}:53/udp" \
+    --publish "127.0.0.1:${DNS_PORT}:53/tcp" \
+    --env DB_HOST=db \
+    --env API_KEY="${API_KEY}" \
+    --volume "${PWD}/docker/geoip.yaml:/etc/powerdns/geoip.yaml:ro,z" \
+    --volume "${PWD}/docker/GeoIP2-City-Test.mmdb:/etc/powerdns/GeoIP2-City-Test.mmdb:ro,z" \
+    "${IMAGE}" >/dev/null
+
+echo "## waiting for the PowerDNS API on port ${API_PORT}"
+for _ in $(seq 90); do
+    if curl --silent --fail --header "X-API-Key: ${API_KEY}" \
+        "http://127.0.0.1:${API_PORT}/api/v1/servers/localhost" >/dev/null; then
+        break
+    fi
+    sleep 1
+done
+
+export POWERDNS_INTEGRATION_HOST=127.0.0.1
+export POWERDNS_INTEGRATION_API_PORT="${API_PORT}"
+export POWERDNS_INTEGRATION_DNS_PORT="${DNS_PORT}"
+export POWERDNS_INTEGRATION_API_KEY="${API_KEY}"
+# for server state the API can't set, e.g. presigned zones
+export POWERDNS_INTEGRATION_PDNSUTIL="${RT} exec ${PDNS} pdnsutil"
+
+echo "## running tests"
+pytest tests/integration "$@"
